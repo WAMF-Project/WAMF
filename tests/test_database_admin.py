@@ -1,9 +1,16 @@
 """Authenticated database workflow; all DBs, packages and restart owners are fake/disposable."""
 
 import io
+import json
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
+from contextlib import closing, contextmanager, nullcontext
+from pathlib import Path
+from queue import SimpleQueue
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,9 +22,15 @@ from app import database_restore_application as application
 from app import database_restore_coordination as coordination
 from app import db
 from app.database_admin import DatabaseJobs
+from app.database_backup_service import BackupPhase
 from app.database_backup_storage import reserve_backup
-from app.database_lifecycle import exclusive_database_lifecycle, maintenance_access
-from app.database_restore_storage import RestoreStorageError
+from app.database_lifecycle import (
+    database_consumer,
+    exclusive_database_lifecycle,
+    maintenance_access,
+)
+from app.database_restore_storage import RestoreStorageError, operation_store
+from tests.storage_sandbox import bind_runtime_database, writable_storage
 from tests.test_database_backup import manifest_for
 from tests.test_database_backup import package as write_package
 from tests.test_database_startup import runtime_config
@@ -28,10 +41,52 @@ HEADERS = {'X-CSRF-Token': 'database-csrf'}
 
 
 @pytest.fixture
-def admin_db(flask_client, tmp_path, monkeypatch):
-    import webui
+def admin_db(flask_app, tmp_dbs, tmp_path, monkeypatch):
+    with admin_database(flask_app, tmp_dbs, tmp_path, monkeypatch) as resources:
+        yield resources
+
+
+@contextmanager
+def owned_database_jobs(patches, *, join_timeout=10):
+    from app import database_admin
+
+    workers = []
+
+    def tracked_thread(**kwargs):
+        worker = threading.Thread(**kwargs)
+        workers.append(worker)
+        return worker
+
+    # Replace only this module's reference. Other users of threading stay real.
+    patches.setattr(database_admin, 'threading', SimpleNamespace(
+        Lock=threading.Lock, Event=threading.Event, Thread=tracked_thread,
+    ))
+    manager = DatabaseJobs()
+    try:
+        yield manager, workers
+    finally:
+        try:
+            with manager.lock:
+                active = manager.active
+            if active is not None:
+                manager.cancel(active)
+        finally:
+            deadline = time.monotonic() + join_timeout
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(timeout=max(0, deadline - time.monotonic()))
+            running = [worker.name for worker in workers if worker.is_alive()]
+            if running:
+                raise TimeoutError(f'Database job worker did not exit before teardown deadline: {running}')
+            assert manager.active is None, 'Database job manager retained an active job after worker exit'
+
+
+@contextmanager
+def admin_database(flask_app, tmp_dbs, tmp_path, monkeypatch):
     from routes import database_admin
 
+    # The dedicated target deliberately crosses online/offline boundaries.
+    # Bind its runtime without an ordinary workspace lifetime lease.
     monkeypatch.setattr(wamf_paths, 'REPO_ROOT', tmp_path)
     target = tmp_path / 'active.db'
     db.ensure_schema(target)
@@ -41,32 +96,26 @@ def admin_db(flask_client, tmp_path, monkeypatch):
     saved = tmp_path / 'config.yml'
     saved.write_text(yaml.safe_dump(config))
     monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(saved))
-    monkeypatch.setattr(webui, 'config', config)
-    monkeypatch.setattr(webui, 'DBPATH', target)
-    monkeypatch.setattr(webui.app, 'secret_key', 'database-session')
-    manager = DatabaseJobs()
-    monkeypatch.setitem(webui.app.extensions, 'database_jobs', manager)
+    monkeypatch.setattr(wamf_paths, 'DEFAULT_DATABASE_PATH', target)
+    bind_runtime_database(config, target, tmp_dbs['name_db'], monkeypatch)
+    monkeypatch.setattr(flask_app, 'secret_key', 'database-session')
     restart = Mock()
     monkeypatch.setattr(database_admin, 'native_restart_available', lambda: True)
     monkeypatch.setattr(database_admin, 'schedule_restart', restart)
-    with flask_client.session_transaction() as session:
+    client = flask_app.test_client()
+    with client.session_transaction() as session:
         session['admin_authenticated'] = True
         session['csrf_token'] = 'database-csrf'
-    yield flask_client, target, restart, manager
-    snapshot = manager.snapshot()
-    if snapshot and not snapshot['done']:
-        manager.cancel(snapshot['job_id'])
-        deadline = time.monotonic() + 10
-        while manager.active is not None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert manager.active is None
+    with owned_database_jobs(monkeypatch) as (manager, _):
+        monkeypatch.setitem(flask_app.extensions, 'database_jobs', manager)
+        yield client, target, restart, manager
 
 
 @pytest.fixture
 def managed(admin_db, tmp_path):
     source = tmp_path / 'input.db'
     db.ensure_schema(source)
-    with sqlite3.connect(source) as conn:
+    with closing(sqlite3.connect(source)) as conn, conn:
         conn.execute("INSERT INTO system_events(timestamp,severity,event_type,message) VALUES ('t','i','TEST','restored-row')")
     return write_package(source.read_bytes(), manifest_for(source), staged=False)
 
@@ -204,7 +253,7 @@ def test_confirm_queues_one_restart_no_application_before_restart(admin_db, mana
         response = client.post(f'{BASE}/operations/{identifier}/restart', json=body, headers=HEADERS)
         assert response.status_code == 200 and response.json['phase'] == 'pending_restart'
     assert restart.call_count == 1 and target.stat().st_ino == before
-    with sqlite3.connect(target) as conn:
+    with closing(sqlite3.connect(target)) as conn:
         assert conn.execute("SELECT count(*) FROM system_events WHERE message='restored-row'").fetchone()[0] == 0
     assert client.get(BASE + '/status').json['operation']['phase'] == 'pending_restart'
     assert client.post(BASE + '/backups', json={}, headers=HEADERS).status_code == 409
@@ -214,12 +263,47 @@ def test_confirm_queues_one_restart_no_application_before_restart(admin_db, mana
         startup.allow_consumers()
         startup.mark_succeeded()
     assert client.get(BASE + '/status').json['operation']['phase'] == 'complete'
-    with sqlite3.connect(target) as conn:
+    with closing(sqlite3.connect(target)) as conn:
         assert conn.execute("SELECT count(*) FROM system_events WHERE message='restored-row'").fetchone()[0] == 1
     with application.database_startup(target) as startup:
         startup.allow_consumers()
         startup.mark_succeeded()
     assert coordination.read_restore_request()['status'] == 'consumed'
+
+
+def test_restart_rejects_changed_saved_database_path(admin_db, managed):
+    import webui
+    from app.config_loader import load_runtime_config
+    from app.config_validation import validate_config
+
+    client, target, restart, _ = admin_db
+    preview = stage(client, managed)
+    assert coordination.read_restore_request() is None
+    restore_root = wamf_paths.get_database_restore_root()
+    before = {path: path.read_bytes() if path.is_file() else None for path in restore_root.rglob('*')}
+    database_before = target.stat().st_ino, target.read_bytes()
+
+    saved = target.parent / 'config.yml'
+    config = yaml.safe_load(saved.read_text())
+    other = target.parent / 'saved-only.db'
+    config['storage']['database_path'] = str(other)
+    saved.write_text(yaml.safe_dump(config))
+    saved_runtime = load_runtime_config()
+    assert validate_config(saved_runtime).is_valid
+    assert wamf_paths.get_database_path(saved_runtime) == other
+
+    body = {'confirmation_token': preview['plan']['confirmation_token'], 'destructive_confirmation': True}
+    response = client.post(f"{BASE}/operations/{preview['operation_id']}/restart", json=body, headers=HEADERS)
+
+    assert response.status_code == 409
+    assert response.json['code'] == 'configuration_changed'
+    assert webui.DBPATH == target
+    assert (target.stat().st_ino, target.read_bytes()) == database_before
+    assert not other.exists()
+    assert coordination.read_restore_request() is None
+    restart.assert_not_called()
+    assert {path: path.read_bytes() if path.is_file() else None
+            for path in restore_root.rglob('*')} == before
 
 
 def test_bad_confirmation_and_standalone_owner_never_queue(admin_db, managed, monkeypatch):
@@ -362,35 +446,176 @@ def test_failed_startup_after_request_is_durable_and_never_reapplied(admin_db, m
     assert status['phase'] == 'recovery_required' and status['application']['rollback_artifact_id']
 
 
-def test_two_requests_cannot_race(admin_db, managed):
-    client, target, _, _ = admin_db
-    previews = [stage(client, managed) for _ in range(2)]
-    for preview in previews:
-        assert staging.confirm_restore_plan(preview['operation_id'], preview['plan']['confirmation_token'], bound_target_path=target).success
-    results = []
+def _join_restore_race_workers(workers):
+    deadline = time.monotonic() + 5
+    for worker in workers:
+        worker.join(timeout=max(0, deadline - time.monotonic()))
+    running = [worker.name for worker in workers if worker.is_alive()]
+    if running:
+        raise TimeoutError(f'Restore race workers did not exit: {running}')
+
+
+def _run_restore_race_threads(barrier, workers):
+    started = []
+    try:
+        for worker in workers:
+            worker.start()
+            started.append(worker)
+        _join_restore_race_workers(started)
+    except BaseException:
+        barrier.abort()
+        _join_restore_race_workers(started)
+        raise
+
+
+def _restore_race_child(target, requests, fail_second_start):
+    results = SimpleQueue()
     barrier = threading.Barrier(2)
+    entered = threading.Event()
 
-    def queue(preview):
-        barrier.wait(timeout=5)
+    def queue_request(identifier, token):
+        entered.set()
         try:
-            results.append(coordination.queue_restore_request(preview['operation_id'], preview['plan']['confirmation_token'], target))
-        except ValueError:
-            results.append('rejected')
+            barrier.wait(timeout=5)
+            try:
+                outcome = coordination.queue_restore_request(identifier, token, target)
+            except RestoreStorageError as exc:
+                if str(exc) != 'Another restore request is pending':
+                    raise
+                outcome = 'rejected'
+            results.put((identifier, outcome))
+        except threading.BrokenBarrierError as exc:
+            results.put(exc)
+        except BaseException as exc:
+            results.put(exc)
+            raise
 
-    threads = [threading.Thread(target=queue, args=(preview,)) for preview in previews]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-    assert results.count(True) == 1 and results.count('rejected') == 1
+    workers = [threading.Thread(target=queue_request, args=request, name=f'restore-race-{index}')
+               for index, request in enumerate(requests)]
+    if fail_second_start:
+        def fail_start():
+            assert entered.wait(5)
+            raise RuntimeError('synthetic second worker start failure')
+
+        with pytest.MonkeyPatch.context() as patches:
+            patches.setattr(workers[1], 'start', fail_start)
+            with pytest.raises(RuntimeError, match='synthetic second worker start failure'):
+                _run_restore_race_threads(barrier, workers)
+        assert [worker.ident is not None for worker in workers] == [True, False]
+        assert barrier.broken and not any(worker.is_alive() for worker in workers)
+        assert isinstance(results.get_nowait(), threading.BrokenBarrierError)
+        assert results.empty()
+        assert coordination.read_restore_request() is None
+        return 'first worker joined after second start failed'
+
+    _run_restore_race_threads(barrier, workers)
+    outcomes = []
+    for _ in workers:
+        result = results.get_nowait()
+        if isinstance(result, BaseException):
+            raise result
+        outcomes.append(result)
+    return outcomes
+
+
+def _run_restore_race_process(target, requests, *, fail_second_start=False):
+    # The child owns the root for its entire process lifetime. A stuck worker
+    # cannot follow a restored parent root, and subprocess.run kills/reaps on timeout.
+    code = """
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import wamf_paths
+from tests.storage_sandbox import bind_writable_storage
+
+target = Path(sys.argv[1]).resolve(strict=True)
+root = Path(sys.argv[2]).resolve(strict=True)
+assert target.is_relative_to(root)
+patches = pytest.MonkeyPatch()
+bind_writable_storage(root, patches)
+patches.setenv('WHOSATMYFEEDER_CONFIG', str(root / 'config.yml'))
+for path in (wamf_paths.get_database_backup_root(), wamf_paths.get_database_restore_root()):
+    assert path.resolve().is_relative_to(root)
+assert wamf_paths.get_database_path().resolve() == target
+
+from tests.test_database_admin import _restore_race_child
+
+requests, fail_second_start = json.load(sys.stdin)
+print(json.dumps(_restore_race_child(target, requests, fail_second_start)))
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, '-B', '-c', code, str(target), str(target.parent)],
+            cwd=Path(__file__).resolve().parents[1],
+            input=json.dumps((requests, fail_second_start)), capture_output=True,
+            text=True, timeout=20, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f'Restore race child was killed and reaped after timeout: {exc.stderr!r}') from exc
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _confirmed_race_requests(client, managed, target):
+    requests = []
+    for _ in range(2):
+        preview = stage(client, managed)
+        identifier, token = preview['operation_id'], preview['plan']['confirmation_token']
+        assert staging.confirm_restore_plan(identifier, token, bound_target_path=target).success
+        requests.append((identifier, token))
+    return requests
+
+
+def test_two_requests_cannot_race(admin_db, managed):
+    client, target, restart, _ = admin_db
+    requests = _confirmed_race_requests(client, managed, target)
+    outcomes = dict(_run_restore_race_process(target, requests))
+    assert outcomes.keys() == {identifier for identifier, _ in requests}
+    assert list(outcomes.values()).count(True) == 1
+    assert list(outcomes.values()).count('rejected') == 1
+    request = coordination.read_restore_request()
+    assert request['status'] == 'queued'
+    assert outcomes[request['restore_operation']] is True
+    assert request['target_path'] == str(target)
+    restart.assert_not_called()
+
+
+def test_restore_race_start_failure_joins_worker_and_preserves_external_request(admin_db, managed, tmp_path_factory):
+    client, target, restart, _ = admin_db
+    requests = _confirmed_race_requests(client, managed, target)
+    active_before = target.stat().st_ino, target.read_bytes()
+    external = tmp_path_factory.mktemp('external-restore')
+    with writable_storage(external):
+        external_target = external / 'active.db'
+        db.ensure_schema(external_target)
+        token = 'b' * 64
+        with operation_store(create=True) as store:
+            store.write({'record_version': 1, 'operation_id': store.identifier,
+                         'phase': 'confirmed', 'target': staging._target(external_target),
+                         'application': None, 'plan': {'confirmation_token': token}})
+            identifier = store.identifier
+        assert coordination.queue_restore_request(identifier, token, external_target)
+        pending = coordination.read_restore_request()
+        assert pending['status'] == 'queued'
+        before = {path: path.read_bytes() if path.is_file() else None for path in external.rglob('*')}
+
+        assert _run_restore_race_process(target, requests, fail_second_start=True) == (
+            'first worker joined after second start failed'
+        )
+        assert coordination.read_restore_request() == pending
+        assert {path: path.read_bytes() if path.is_file() else None
+                for path in external.rglob('*')} == before
+
+    assert coordination.read_restore_request() is None
+    assert (target.stat().st_ino, target.read_bytes()) == active_before
+    restart.assert_not_called()
 
 
 def test_progress_and_cancellation_endpoint(admin_db, monkeypatch):
-    from types import SimpleNamespace
-
     from app import database_admin
-    from app.database_backup_service import BackupPhase
 
     client, _, _, _ = admin_db
     entered = threading.Event()
@@ -410,3 +635,105 @@ def test_progress_and_cancellation_endpoint(admin_db, monkeypatch):
     assert client.get(f'{BASE}/jobs/{identifier}').json['percent'] == 50
     assert client.post(f'{BASE}/jobs/{identifier}/cancel', json={}, headers=HEADERS).json['success']
     assert wait_job(client, identifier)['phase'] == 'cancelled'
+
+
+@pytest.mark.parametrize('failure', [None, 'worker', 'body'], ids=['cancelled', 'worker-failed', 'body-failed'])
+def test_admin_teardown_waits_for_worker_cleanup(flask_app, tmp_dbs, tmp_path, failure):
+    import webui
+    from app import database_admin
+    from app.config_editor import get_config_path
+
+    enclosing_config = webui.config
+    enclosing_target = webui.DBPATH
+    enclosing_root = wamf_paths.REPO_ROOT
+    enclosing_path = get_config_path()
+    entered, cancellation, cleaned = threading.Event(), threading.Event(), threading.Event()
+    workers = []
+
+    body = pytest.raises(RuntimeError, match='synthetic test body error') if failure == 'body' else nullcontext()
+    with (body, pytest.MonkeyPatch.context() as patches,
+          admin_database(flask_app, tmp_dbs, tmp_path, patches) as resources):
+        _, target, _, manager = resources
+        original_cancel = manager.cancel
+
+        def cancel(identifier):
+            result = original_cancel(identifier)
+            cancellation.set()
+            return result
+
+        def backup(path, root, *, progress, cancelled):
+            with database_consumer(path):
+                workers.append(threading.current_thread())
+                entered.set()
+                assert cancellation.wait(5)
+                assert cancelled()
+                assert root == wamf_paths.get_database_backup_root()
+                assert webui.DBPATH == target
+                assert get_config_path() == str(tmp_path / 'config.yml')
+                if failure == 'worker':
+                    raise OSError('synthetic worker error')
+                return SimpleNamespace(phase=BackupPhase.CANCELLED, success=False, code=BackupPhase.CANCELLED,
+                                       summary='Backup cancelled.', backup_id=None, final_size=None)
+
+        def cleanup():
+            assert webui.DBPATH == target
+            assert wamf_paths.REPO_ROOT == tmp_path
+            with exclusive_database_lifecycle(target):
+                cleaned.set()
+
+        patches.setattr(manager, 'cancel', cancel)
+        patches.setattr(database_admin, 'create_backup', backup)
+        identifier = manager.start('backup', target, cleanup=cleanup)
+        assert entered.wait(5)
+        worker, = workers
+        join = Mock(wraps=worker.join)
+        patches.setattr(worker, 'join', join)
+        assert worker.is_alive()
+        if failure == 'body':
+            raise RuntimeError('synthetic test body error')
+
+    join.assert_called_once()
+    assert cleaned.is_set() and not worker.is_alive()
+    assert manager.active is None
+    result = manager.snapshot(identifier)
+    assert result['done']
+    assert result['phase'] == ('failed' if failure == 'worker' else 'cancelled')
+    assert result['result']['code'] == ('storage_error' if failure == 'worker' else 'cancelled')
+    assert webui.config is enclosing_config
+    assert webui.DBPATH == enclosing_target
+    assert wamf_paths.REPO_ROOT == enclosing_root
+    assert get_config_path() == enclosing_path
+
+
+def test_admin_worker_timeout_is_reported(tmp_path, monkeypatch):
+    from app import database_admin
+
+    terminal, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(database_admin, 'create_backup', Mock(side_effect=OSError('synthetic backup failure')))
+    workers = []
+    try:
+        with (pytest.raises(TimeoutError, match='Database job worker did not exit'),
+              owned_database_jobs(monkeypatch, join_timeout=0) as (manager, workers)):
+            create_thread = database_admin.threading.Thread
+
+            def delayed_exit(*, target, **kwargs):
+                def run():
+                    target()
+                    terminal.set()
+                    release.wait(5)
+
+                return create_thread(target=run, **kwargs)
+
+            monkeypatch.setattr(database_admin.threading, 'Thread', delayed_exit)
+            identifier = manager.start('backup', tmp_path / 'active.db')
+            assert terminal.wait(5)
+            assert manager.snapshot(identifier)['done']
+            assert manager.active is None
+    finally:
+        release.set()
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join(timeout=5)
+            assert not worker.is_alive()
+    assert manager.active is None
+    assert manager.snapshot(identifier)['done']

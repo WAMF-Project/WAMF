@@ -35,7 +35,7 @@ def saved_frigate(flask_client, tmp_path, monkeypatch):
         True, 'success', MESSAGES['success'], 12, '2026-10-19T12:00:00+00:00',
     ))
     monkeypatch.setattr(admin, 'probe_frigate_connection', probe)
-    return webui.app.test_client(), config_path, secrets_path, probe
+    return flask_client, config_path, secrets_path, probe
 
 
 def enable_auth(monkeypatch, client, *, authenticated):

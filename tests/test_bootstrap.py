@@ -1,4 +1,6 @@
 import re
+import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -396,11 +398,19 @@ def test_migration_lock_failure_leaves_legacy_active(config_path, monkeypatch):
 
 
 def test_default_paths_are_independent_of_cwd(tmp_path, monkeypatch):
-    from app.db import NAMES_DB_PATH
     monkeypatch.delenv('WHOSATMYFEEDER_CONFIG', raising=False)
     monkeypatch.chdir(tmp_path)
     assert Path(config_editor.get_config_path()) == bootstrap.REPO_ROOT / 'config/config.yml'
-    assert Path(NAMES_DB_PATH) == bootstrap.REPO_ROOT / 'birdnames.db'
+    # Inspect the production default without pytest's writable-storage patches.
+    # Importing db is inert: no SQLite connection or application startup occurs.
+    result = subprocess.run(
+        [sys.executable, '-B', '-c',
+         ('import sys; sys.path.insert(0, sys.argv[1]); '
+          'from app.db import NAMES_DB_PATH; print(NAMES_DB_PATH)'),
+         str(bootstrap.REPO_ROOT)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    assert Path(result.stdout.strip()) == bootstrap.REPO_ROOT / 'birdnames.db'
 
 
 def test_relative_override_uses_callers_directory(tmp_path, monkeypatch):

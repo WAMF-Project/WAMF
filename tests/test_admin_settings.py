@@ -83,7 +83,7 @@ def test_settings_cached_only_health_and_explicit_view_reuses_request_result(
     flask_client, tmp_path, monkeypatch,
 ):
     from unittest.mock import Mock
-    import webui
+
     from app import health
     from app.frigate_health import FrigateHealthCache
 
@@ -603,6 +603,7 @@ def test_settings_form_keeps_existing_csrf_protection(
     flask_client, tmp_path, monkeypatch
 ):
     from werkzeug.security import generate_password_hash
+
     import webui
 
     config_path, _ = configure_paths(tmp_path, monkeypatch)
@@ -661,8 +662,12 @@ def test_species_metadata_navigation_has_active_state(
 ):
     configure_paths(tmp_path, monkeypatch)
     disable_runtime_reload(monkeypatch)
+    with flask_client.session_transaction() as session:
+        session["admin_authenticated"] = True
 
-    html = flask_client.get("/admin/species").get_data(as_text=True)
+    response = flask_client.get("/admin/species")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
     assert re.search(
         r'class="app-nav-link active"\s+href="/admin/species"\s+'
         r'aria-current="page"[^>]*>Species Metadata</a>',

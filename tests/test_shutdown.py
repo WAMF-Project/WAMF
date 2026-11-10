@@ -82,6 +82,7 @@ def test_supervisor_kills_graceful_worker_after_bounded_join():
 
 
 @pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_watchdog_does_not_respawn_when_shutdown_requested_during_wait(monkeypatch, signum):
     import speciesid
     monkeypatch.setattr(speciesid, 'config', {
@@ -117,6 +118,10 @@ import signal
 import sys
 import time
 from unittest.mock import MagicMock
+
+import wamf_paths
+# The standalone supervisor must keep backup/restore and model writes temporary.
+wamf_paths.REPO_ROOT = Path(os.environ['WHOSATMYFEEDER_CONFIG']).parent
 
 for name in ('PIL', 'PIL.Image', 'PIL.ImageOps'):
     sys.modules[name] = MagicMock()

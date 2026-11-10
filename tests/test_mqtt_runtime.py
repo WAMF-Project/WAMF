@@ -451,6 +451,7 @@ def test_review_snapshot_uses_generation_authority_and_safe_issues(runtime):
     assert state.review_issue_count == 0
 
 
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_native_watchdog_withdraws_old_generation_before_starting_replacement(runtime, monkeypatch):
     import speciesid
 
@@ -556,6 +557,7 @@ def test_manager_is_created_before_application_threads_and_remains_usable_from_t
 
 
 @pytest.mark.parametrize('setup_required', [False, True])
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_native_supervisor_creates_diagnostics_before_any_worker(runtime, monkeypatch, setup_required):
     import speciesid
 

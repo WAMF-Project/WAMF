@@ -4,7 +4,6 @@ Tests for the MQTT new-species-ever notification feature.
 
 import inspect
 import json
-import os
 import sqlite3
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
@@ -14,15 +13,15 @@ from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 
-# Explicit configuration loading in these tests uses the example by default.
-os.environ.setdefault("WHOSATMYFEEDER_CONFIG", "config/config.yml.example")
-
 import speciesid
 
 
 @pytest.fixture(autouse=True)
-def preserve_health_worker_state(monkeypatch):
+def preserve_health_worker_state(monkeypatch, tmp_path):
     from app import health
+    path = tmp_path / 'config.yml'
+    path.write_text('config_version: 2\n', encoding='utf-8')
+    monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(path))
     monkeypatch.setattr(health, '_detection_worker_enabled', None)
     monkeypatch.setattr(speciesid, 'configure_worker_signals', lambda: None)
 
@@ -616,6 +615,7 @@ def test_successful_mqtt_connection_subscribes_to_configured_topic(monkeypatch):
     assert [item.args for item in client.subscribe.call_args_list] == [('custom/events',), ('custom/reviews',)]
 
 
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_parent_initializes_config_and_schema_before_spawning_workers(monkeypatch):
     calls = []
     monkeypatch.setattr(speciesid, 'config', {

@@ -502,6 +502,22 @@ def test_run_loads_effective_config_once(tmp_path, monkeypatch):
     assert loads == [True]
 
 
+@contextmanager
+def contention_threads(release, *threads):
+    started = []
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+        yield
+    finally:
+        release.set()
+        for thread in started:
+            thread.join(timeout=2)
+        running = [thread.name for thread in started if thread.is_alive()]
+        assert not running, f'Contention threads did not exit: {running}'
+
+
 def test_second_in_process_run_returns_already_running(tmp_path, monkeypatch):
     from app import retention_service
 
@@ -520,12 +536,9 @@ def test_second_in_process_run_returns_already_running(tmp_path, monkeypatch):
             retention_service.run_retention("first", config=config)
         )
     )
-    thread.start()
-    assert entered.wait(1)
-
-    second = retention_service.run_retention("second", config=config)
-    release.set()
-    thread.join(2)
+    with contention_threads(release, thread):
+        assert entered.wait(1)
+        second = retention_service.run_retention("second", config=config)
 
     assert second.outcome == "already_running"
     assert second.trigger == "second"
@@ -600,12 +613,30 @@ def test_media_coordination_guard_serializes_archive_and_scan(tmp_path):
 
     first_thread = threading.Thread(target=first)
     second_thread = threading.Thread(target=second)
-    first_thread.start()
-    second_thread.start()
-    assert first_entered.wait(1)
-    assert not second_entered.wait(0.05)
-    release.set()
-    first_thread.join(2)
-    second_thread.join(2)
+    with contention_threads(release, first_thread, second_thread):
+        assert first_entered.wait(1)
+        assert not second_entered.wait(0.05)
 
     assert second_entered.is_set()
+
+
+def test_contention_threads_are_released_and_joined_after_body_failure():
+    release = threading.Event()
+    entered = [threading.Event(), threading.Event()]
+    completed = [threading.Event(), threading.Event()]
+
+    def wait_for_release(ready, done):
+        ready.set()
+        if release.wait(2):
+            done.set()
+
+    threads = [threading.Thread(target=wait_for_release, args=(ready, done))
+               for ready, done in zip(entered, completed, strict=True)]
+    with pytest.raises(AssertionError, match='synthetic contention failure'), contention_threads(release, *threads):
+        assert all(ready.wait(1) for ready in entered)
+        assert not any(done.is_set() for done in completed)
+        raise AssertionError('synthetic contention failure')
+
+    assert release.is_set()
+    assert all(done.is_set() for done in completed)
+    assert not any(thread.is_alive() for thread in threads)

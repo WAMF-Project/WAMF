@@ -6,14 +6,19 @@ from pathlib import Path
 import pytest
 import yaml
 
+import wamf_paths
 from app.config_forms import build_settings_candidate
 from app.config_migration import migrate_config
 from app.config_validation import validate_config
 from app.model_catalogue import ModelCatalogueError, load_catalogue
 from app.model_registry import (
-    ModelSelectionError, artifact_path, discover_local_models, resolve_classifier_model,
+    ModelSelectionError,
+    artifact_path,
+    discover_local_models,
+    resolve_classifier_model,
 )
-import wamf_paths
+
+SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture
@@ -82,7 +87,7 @@ def test_managed_paths_reject_symlink_escape(tmp_path, level):
 def test_bundled_model_is_recognized_by_size_and_hash(catalogue):
     local, = discover_local_models(catalogue, {})
     assert local.installed and local.bundled and local.integrity_verified
-    assert local.path == wamf_paths.REPO_ROOT / "model.tflite"
+    assert local.path == SOURCE_ROOT / "model.tflite"
     assert local.issue is None
     # Identity verification does not claim interpreter validation or activation.
     assert not hasattr(local, "active")
@@ -127,7 +132,7 @@ def test_downloaded_discovery_requires_final_file_and_does_not_validate(catalogu
 def test_legacy_resolution_preserves_root_absolute_and_home(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    for value, expected in [("models/manual.tflite", wamf_paths.REPO_ROOT / "models/manual.tflite"),
+    for value, expected in [("models/manual.tflite", SOURCE_ROOT / "models/manual.tflite"),
                             ("/external/custom.tflite", Path("/external/custom.tflite")),
                             ("~/custom.tflite", tmp_path / "home/custom.tflite")]:
         selection = resolve_classifier_model({"classification": {"model": value}})
@@ -141,7 +146,7 @@ def test_managed_resolution_and_migration_preserve_identity(catalogue):
     assert migrated["classification"] == config["classification"]
     selection = resolve_classifier_model(migrated, catalogue)
     assert selection.managed and selection.artifact == catalogue.default_artifact
-    assert selection.path == wamf_paths.REPO_ROOT / "model.tflite"
+    assert selection.path == SOURCE_ROOT / "model.tflite"
     validation = validate_config(migrated, catalogue=catalogue)
     assert not any(issue.field.startswith("classification") for issue in validation.errors + validation.readiness_issues)
 
@@ -213,6 +218,6 @@ def test_missing_catalogue_cannot_fall_back_to_legacy(monkeypatch):
 def test_symlink_escape_is_reported_in_discovery(catalogue, tmp_path):
     root = tmp_path / "root"
     root.mkdir()
-    (root / "model.tflite").symlink_to(wamf_paths.REPO_ROOT / "model.tflite")
+    (root / "model.tflite").symlink_to(SOURCE_ROOT / "model.tflite")
     local, = discover_local_models(catalogue, {}, repo_root=root)
     assert not local.installed and local.path is None and local.issue == "unsafe_path"

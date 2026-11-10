@@ -25,6 +25,7 @@ from app.database_lifecycle import (
 )
 from app.database_restore_storage import operation_store
 from app.db_inspection import DatabaseCompatibility, inspect_database
+from tests.flask_startup import owned_flask_startup
 from tests.test_database_backup import manifest_for
 from tests.test_database_backup import package as write_package
 from tests.test_db_migrations import current_prebaseline, legacy_database
@@ -462,19 +463,28 @@ def test_offline_rollback_checks_explicit_target_identity(prepared):
     assert messages(target) == ['restored data']
 
 
-def test_lifecycle_exclusion_crosses_process_boundaries(prepared):
+def test_lifecycle_exclusion_crosses_process_boundaries(prepared, tmp_path):
     target, _, _ = prepared
     script = '''
 import sys
-from app.database_lifecycle import database_consumer, DatabaseLifecycleError
-try:
-    with database_consumer(sys.argv[1]):
-        print('unsafe')
-except DatabaseLifecycleError:
-    print('excluded')
+from pathlib import Path
+from tests.storage_sandbox import writable_storage
+from wamf_paths import get_database_restore_root
+
+with writable_storage(Path(sys.argv[2]).resolve(strict=True)) as root:
+    assert Path(sys.argv[1]).is_relative_to(root)
+    assert get_database_restore_root().is_relative_to(root)
+    from app.database_lifecycle import database_consumer, DatabaseLifecycleError
+
+    try:
+        with database_consumer(sys.argv[1]):
+            print('unsafe')
+    except DatabaseLifecycleError as exc:
+        assert 'lifecycle is in use' in str(exc)
+        print('excluded')
 '''
     with exclusive_database_lifecycle(target):
-        child = subprocess.run([sys.executable, '-B', '-c', script, str(target)],
+        child = subprocess.run([sys.executable, '-B', '-c', script, str(target), str(tmp_path)],
                                capture_output=True, text=True, timeout=5, check=True)
     assert child.stdout.strip() == 'excluded'
 
@@ -502,15 +512,16 @@ def test_completed_restore_does_not_block_future_schema_migrations(prepared, mon
 
 
 def test_standalone_flask_holds_a_lifetime_consumer_lease(prepared, tmp_path):
-    import webui
     from tests.test_database_startup import runtime_config
 
     target, _, _ = prepared
     config = runtime_config(tmp_path)
     config['storage']['database_path'] = str(target)
-    webui.initialize_app(config)
-    with pytest.raises(DatabaseLifecycleError), exclusive_database_lifecycle(target):
+    with (owned_flask_startup(config), pytest.raises(DatabaseLifecycleError),
+          exclusive_database_lifecycle(target)):
         pytest.fail('An initialized Flask app must exclude offline restore')
+    with exclusive_database_lifecycle(target):
+        pass
 
 
 def test_crash_after_startup_validation_preserves_partial_startup_writes(prepared):

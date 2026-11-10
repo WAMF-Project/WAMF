@@ -2,6 +2,7 @@
 
 import os
 import sys
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def main():
-    with TemporaryDirectory(prefix='wamf-browser-') as directory:
+    with TemporaryDirectory(prefix='wamf-browser-') as directory, ExitStack() as owner:
         root = Path(directory)
         config = {
             'config_version': 2,
@@ -34,7 +35,9 @@ def main():
         import wamf_paths
         wamf_paths.REPO_ROOT = root  # Database artifacts must never use Bird-Lab storage.
         import webui
-        webui.initialize_app()
+        from tests.flask_startup import owned_flask_startup
+
+        owner.enter_context(owned_flask_startup())
         from flask import g, request, session
 
         from app import health

@@ -657,6 +657,7 @@ def _native_config(schedule_enabled):
 @pytest.mark.parametrize(
     ("enabled", "expected_processes"), [(False, 2), (True, 3)]
 )
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_native_supervisor_starts_exactly_one_scheduler_only_when_enabled(
     monkeypatch, enabled, expected_processes
 ):
@@ -695,6 +696,7 @@ def test_native_supervisor_starts_exactly_one_scheduler_only_when_enabled(
         )
 
 
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_scheduler_starts_even_when_mqtt_frigate_readiness_disables_detector(
     monkeypatch,
 ):

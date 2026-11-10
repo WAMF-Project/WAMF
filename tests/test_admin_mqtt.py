@@ -9,7 +9,6 @@ from werkzeug.security import generate_password_hash
 
 from app.mqtt_connection import MESSAGES, MqttProbeResult
 
-
 URL = '/admin/config/mqtt/test'
 
 
@@ -39,7 +38,7 @@ def saved_mqtt(flask_client, tmp_path, monkeypatch):
         True, 'success', MESSAGES['success'], 12, '2026-10-18T12:00:00+00:00',
     ))
     monkeypatch.setattr(admin, 'probe_mqtt_connection', probe)
-    return webui.app.test_client(), config_path, secrets_path, probe
+    return flask_client, config_path, secrets_path, probe
 
 
 def enable_auth(monkeypatch, client, *, authenticated):
@@ -57,7 +56,7 @@ def enable_auth(monkeypatch, client, *, authenticated):
 
 @pytest.mark.parametrize('code', MESSAGES)
 def test_all_probe_outcomes_are_small_sanitized_no_store_json(saved_mqtt, code, caplog):
-    client, config_path, secrets_path, probe = saved_mqtt
+    client, config_path, _, probe = saved_mqtt
     expected = MqttProbeResult(code == 'success', code, MESSAGES[code], 12, '2026-10-18T12:00:00+00:00')
     probe.return_value = expected
     before = {p.name: p.read_bytes() for p in config_path.parent.iterdir()}
@@ -187,6 +186,7 @@ def test_route_uses_m1_probe_without_event_operations(saved_mqtt, monkeypatch):
         if payload is None:
             return '', None
         import json
+
         from app.mqtt_settings import MqttSettings
         saved = json.loads(payload)
         return mqtt_connection._probe_in_worker(MqttSettings(**saved['settings']), saved['timeout']), None

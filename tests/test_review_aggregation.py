@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -261,15 +262,24 @@ def test_callback_waits_unknown_and_degraded_but_falls_back_confirmed_unsupporte
     legacy.assert_called_once()
 
 
-def test_grouped_deletion_suppresses_preserves_review_and_shared_media(database, flask_client, monkeypatch):
+@pytest.fixture
+def review_workspace(bound_database):
+    path = bound_database.path
+    # These scenarios assert the exact detections created by review processing.
+    with closing(db.connect_db(path)) as conn, conn:
+        conn.execute('DELETE FROM detections')
+    return path
+
+
+def test_grouped_deletion_suppresses_preserves_review_and_shared_media(review_workspace, flask_client, monkeypatch):
     import webui
 
+    database = review_workspace
     evidence(database)
     finish(database)
     with metadata_connection(database) as conn:
         conn.execute("UPDATE detections SET wamf_snapshot_path='shared.jpg'")
         conn.execute("INSERT INTO detections(detection_time,display_name,frigate_event,wamf_snapshot_path) VALUES('2000-01-01','other','history','shared.jpg')")
-    monkeypatch.setattr(webui, 'DBPATH', database)
     monkeypatch.setattr(webui, 'is_admin_auth_enabled', lambda: False)
     delete_media = Mock(return_value=[])
     monkeypatch.setattr(webui, 'delete_wamf_media_files', delete_media)
@@ -283,14 +293,10 @@ def test_grouped_deletion_suppresses_preserves_review_and_shared_media(database,
     assert [row['frigate_event'] for row in rows(database)] == ['history']
 
 
-def test_grouped_recent_api_and_history_render(database, flask_client, monkeypatch):
-    import webui
-    from app import queries
-
+def test_grouped_recent_api_and_history_render(review_workspace, flask_client):
+    database = review_workspace
     evidence(database)
     finish(database)
-    monkeypatch.setattr(webui, 'DBPATH', database)
-    monkeypatch.setattr(queries, 'DBPATH', database)
     response = flask_client.get('/api/detections/recent')
     assert response.status_code == 200
     assert len(response.json) == 1

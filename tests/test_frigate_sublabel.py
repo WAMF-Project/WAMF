@@ -6,35 +6,28 @@ Frigate-supplied sub_label (common_name, score) if present. This also covers
 the get_scientific_name() reverse lookup including the 20-char truncation
 prefix-match strategy.
 
-Heavy ML deps are patched out before importing speciesid — same pattern as
-test_new_species.py.
+Event-processing collaborators are patched only while the helper runs; real
+dependency modules remain available to the rest of the test suite.
 """
 import json
-import os
 import sqlite3
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-os.environ.setdefault('WHOSATMYFEEDER_CONFIG', 'config/config.yml.example')
-
-for _mod in [
-    "numpy",
-    "ai_edge_litert",
-    "ai_edge_litert.interpreter",
-    "PIL", "PIL.Image", "PIL.ImageOps",
-    "paho", "paho.mqtt", "paho.mqtt.client",
-]:
-    sys.modules.setdefault(_mod, MagicMock())
-
-import speciesid  # noqa: E402
-import app.queries as queries    # noqa: E402
-
+import speciesid
+from app import queries
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def isolated_configuration(monkeypatch, tmp_path):
+    path = tmp_path / 'config.yml'
+    path.write_text('config_version: 2\n', encoding='utf-8')
+    monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(path))
+
 
 def _make_det_db(path: str) -> None:
     conn = sqlite3.connect(path)
@@ -134,7 +127,7 @@ def _run_on_message(fresh_db, wamf_score, sub_label=None, event_id='evt-fallback
                     retained=False, topic='frigate/events', event_type='new',
                     camera='birdcam', label='bird', deliveries=1):
     """Run on_message with a mocked classifier result and optional Frigate sub_label."""
-    speciesid.config = {
+    config = {
         'frigate': {
             'camera': ['birdcam'],
             'frigate_url': 'http://localhost:5000',
@@ -170,7 +163,8 @@ def _run_on_message(fresh_db, wamf_score, sub_label=None, event_id='evt-fallback
 
     client = MagicMock()
 
-    with patch.object(speciesid, 'DBPATH', fresh_db), \
+    with patch.object(speciesid, 'config', config), \
+         patch.object(speciesid, 'DBPATH', fresh_db), \
          patch.object(speciesid, 'frigate_client', mock_frigate), \
          patch('speciesid.Image') as mock_Image, \
          patch('speciesid.classify', return_value=[fake_category]), \
@@ -185,6 +179,16 @@ def _run_on_message(fresh_db, wamf_score, sub_label=None, event_id='evt-fallback
             speciesid.on_message(client, None, msg)
 
     return client, mock_publish
+
+
+def test_on_message_collaborator_patches_are_restored(fresh_db):
+    names = ('config', 'DBPATH', 'frigate_client', 'Image', 'classify',
+             'get_common_name', 'get_scientific_name', 'archive_snapshot',
+             'archive_clip', 'set_sublabel', 'publish_new_species')
+    before = {name: getattr(speciesid, name) for name in names}
+    _run_on_message(fresh_db, wamf_score=0.13, sub_label=['American Robin', 0.85])
+    for name, value in before.items():
+        assert getattr(speciesid, name) is value, name
 
 
 def test_fallback_used_when_wamf_below_threshold(fresh_db):

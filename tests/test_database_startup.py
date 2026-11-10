@@ -5,16 +5,27 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock
 
 import pytest
 import yaml
 
 from app import db
+from app.database_restore import _target
+from app.database_restore_coordination import (
+    queue_restore_request,
+    read_restore_request,
+)
+from app.database_restore_storage import operation_store
+from tests.flask_startup import owned_flask_startup
+from tests.storage_sandbox import writable_storage
 
 ROOT = Path(__file__).resolve().parents[1]
+pytestmark = pytest.mark.usefixtures('standalone_startup_storage')
 
 
 def runtime_config(tmp_path):
@@ -36,9 +47,13 @@ def runtime_config(tmp_path):
 def test_import_is_inert_even_with_missing_configuration(tmp_path, module_name):
     code = '''
 import importlib
+import sys
 from pathlib import Path
 from unittest.mock import patch
-with patch('app.config_loader.load_runtime_config', side_effect=AssertionError('config read')), \\
+from tests.storage_sandbox import writable_storage
+
+with writable_storage(Path(sys.argv[1]).resolve(strict=True)), \\
+     patch('app.config_loader.load_runtime_config', side_effect=AssertionError('config read')), \\
      patch('app.db.ensure_schema', side_effect=AssertionError('migration')), \\
      patch('wamf_paths.ensure_storage_paths', side_effect=AssertionError('storage')), \\
      patch('sqlite3.connect', side_effect=AssertionError('database opened')), \\
@@ -48,7 +63,7 @@ with patch('app.config_loader.load_runtime_config', side_effect=AssertionError('
     importlib.reload(module)
 '''.replace('MODULE_NAME', repr(module_name))
     env = dict(os.environ, WHOSATMYFEEDER_CONFIG=str(tmp_path / 'missing/config.yml'))
-    result = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, env=env,
+    result = subprocess.run([sys.executable, '-B', '-c', code, str(tmp_path)], cwd=ROOT, env=env,
                             capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / 'missing').exists()
@@ -185,7 +200,7 @@ def test_consumers_remain_bound_when_saved_config_changes_or_disappears(tmp_path
     config_path.write_text('storage: {database_path: /not/the/initialized.db}')
     for target in (speciesid.DBPATH, webui.DBPATH, queries.DBPATH, health.DB_PATH, system_events.DB_PATH):
         assert target == path
-        with db.connect_db(target) as conn:
+        with closing(db.connect_db(target)) as conn:
             assert conn.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0] == 7
     config_path.unlink()
     # These APIs previously resolved paths dynamically; production now pins them.
@@ -201,82 +216,86 @@ def test_standalone_flask_explicit_initialization(tmp_path, monkeypatch):
     monkeypatch.setattr(webui, 'load_runtime_config', MagicMock(return_value=candidate))
     migrations = MagicMock(wraps=db.ensure_schema)
     monkeypatch.setattr(webui, 'ensure_schema', migrations)
-    assert webui.initialize_app() is webui.app
-    path = Path(candidate['storage']['database_path'])
-    migrations.assert_called_once_with(path)
-    assert webui.DBPATH == path
-    with webui.app.test_client() as client:
-        assert client.get('/login').status_code == 302  # Authentication disabled.
+    with owned_flask_startup() as app:
+        assert app is webui.app
+        path = Path(candidate['storage']['database_path'])
+        migrations.assert_called_once_with(path)
+        assert webui.DBPATH == path
+        with app.test_client() as client:
+            assert client.get('/login').status_code == 302  # Authentication disabled.
+
+
+def _run_worker_in_storage(worker, root, send, *args):
+    from wamf_paths import get_database_restore_root
+
+    with send, writable_storage(root.resolve(strict=True)):
+        restore_root = get_database_restore_root()
+        assert restore_root.is_relative_to(root)
+        worker(*args, send)
+        send.send(restore_root)
 
 
 def _spawn_import_check(send):
-    try:
-        from unittest.mock import patch
-        with patch('app.db.ensure_schema', side_effect=AssertionError('child migration')):
-            for name in ('webui', 'speciesid'):
-                importlib.reload(importlib.import_module(name))
-        send.send('ok')
-    finally:
-        send.close()
+    from unittest.mock import patch
+    with patch('app.db.ensure_schema', side_effect=AssertionError('child migration')):
+        for name in ('webui', 'speciesid'):
+            importlib.reload(importlib.import_module(name))
+    send.send('ok')
 
 
 def _web_worker_check(candidate, path, send):
-    try:
-        from unittest.mock import patch
+    from unittest.mock import patch
 
-        import speciesid
-        import webui
-        from app import health, queries, system_events
+    import speciesid
+    import webui
+    from app import health, queries, system_events
 
-        def monitor(**kwargs):
-            assert speciesid.DBPATH == path
-            assert webui.DBPATH == queries.DBPATH == health.DB_PATH == system_events.DB_PATH == path
-            with db.connect_db(queries.DBPATH) as conn:
-                assert conn.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0] == 7
-            send.send('health')
-        def serve(**kwargs):
-            send.send('flask')
-        with patch('speciesid.ensure_schema', side_effect=AssertionError('child migration')), \
-             patch('webui.ensure_schema', side_effect=AssertionError('child migration')), \
-             patch('speciesid.load_runtime_config', side_effect=AssertionError('child reload')), \
-             patch('webui.load_runtime_config', side_effect=AssertionError('child reload')), \
-             patch('speciesid.start_health_monitor', side_effect=monitor), \
-             patch.object(webui.app, 'run', side_effect=serve):
-            speciesid.run_webui(None, candidate, path)
-    finally:
-        send.close()
+    def monitor(**kwargs):
+        assert speciesid.DBPATH == path
+        assert webui.DBPATH == queries.DBPATH == health.DB_PATH == system_events.DB_PATH == path
+        with closing(db.connect_db(queries.DBPATH)) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0] == 7
+        send.send('health')
+    def serve(**kwargs):
+        send.send('flask')
+    with patch('speciesid.ensure_schema', side_effect=AssertionError('child migration')), \
+         patch('webui.ensure_schema', side_effect=AssertionError('child migration')), \
+         patch('speciesid.load_runtime_config', side_effect=AssertionError('child reload')), \
+         patch('webui.load_runtime_config', side_effect=AssertionError('child reload')), \
+         patch('speciesid.start_health_monitor', side_effect=monitor), \
+         patch.object(webui.app, 'run', side_effect=serve):
+        speciesid.run_webui(None, candidate, path)
 
 
 def _mqtt_worker_check(candidate, path, send):
-    try:
-        from unittest.mock import patch
+    from unittest.mock import patch
 
-        import speciesid
-        from app import queries, system_events
+    import speciesid
+    from app import queries, system_events
 
-        def classifier(writer):
-            assert speciesid.DBPATH == queries.DBPATH == system_events.DB_PATH == path
-            send.send('classifier')
-        client = MagicMock()
-        client.loop_forever.side_effect = lambda: send.send('mqtt')
-        with patch('speciesid.ensure_schema', side_effect=AssertionError('child migration')), \
-             patch('speciesid.load_runtime_config', side_effect=AssertionError('child reload')), \
-             patch('speciesid.initialize_worker_classifier', side_effect=classifier), \
-             patch('app.frigate_client.FrigateClient._review_request', side_effect=RuntimeError('network disabled')), \
-             patch('speciesid.mqtt.Client', return_value=client):
-            speciesid.run_mqtt_client(None, candidate, path)
-    finally:
-        send.close()
+    def classifier(writer):
+        assert speciesid.DBPATH == queries.DBPATH == system_events.DB_PATH == path
+        send.send('classifier')
+    client = MagicMock()
+    client.loop_forever.side_effect = lambda: send.send('mqtt')
+    with patch('speciesid.ensure_schema', side_effect=AssertionError('child migration')), \
+         patch('speciesid.load_runtime_config', side_effect=AssertionError('child reload')), \
+         patch('speciesid.initialize_worker_classifier', side_effect=classifier), \
+         patch('app.frigate_client.FrigateClient._review_request', side_effect=RuntimeError('network disabled')), \
+         patch('speciesid.mqtt.Client', return_value=client):
+        speciesid.run_mqtt_client(None, candidate, path)
 
 
 @pytest.mark.parametrize('method', ['fork', 'spawn'])
 @pytest.mark.parametrize('worker', ['import', 'flask', 'mqtt'])
-def test_fork_and_spawn_do_not_migrate_or_reload(tmp_path, monkeypatch, method, worker):
+def test_fork_and_spawn_do_not_migrate_or_reload(standalone_startup_storage, monkeypatch, method, worker):
+    from wamf_paths import get_database_restore_root
+
+    tmp_path = standalone_startup_storage
     context = multiprocessing.get_context(method)
-    read, send = context.Pipe(duplex=False)
     if worker == 'import':
         monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(tmp_path / 'missing.yml'))
-        target, args, expected = _spawn_import_check, (send,), ['ok']
+        target, args, expected = _spawn_import_check, (), ['ok']
     else:
         candidate = runtime_config(tmp_path)
         path = Path(candidate['storage']['database_path'])
@@ -284,21 +303,29 @@ def test_fork_and_spawn_do_not_migrate_or_reload(tmp_path, monkeypatch, method, 
         monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(tmp_path / 'missing.yml'))
         target = _web_worker_check if worker == 'flask' else _mqtt_worker_check
         expected = ['health', 'flask'] if worker == 'flask' else ['classifier', 'mqtt']
-        args = (candidate, path, send)
-    process = context.Process(target=target, args=args)
-    process.start()
-    send.close()
-    try:
-        for message in expected:
-            assert read.poll(15)
-            assert read.recv() == message
-        process.join(timeout=10)
-        assert process.exitcode == 0
-    finally:
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=5)
-        read.close()
+        args = (candidate, path)
+    read, send = context.Pipe(duplex=False)
+    with read, send:
+        process = context.Process(target=_run_worker_in_storage, args=(target, tmp_path, send, *args))
+        try:
+            process.start()
+            send.close()
+            for message in expected:
+                assert read.poll(15)
+                assert read.recv() == message
+            process.join(timeout=10)
+            assert process.exitcode == 0
+            assert read.poll(0)
+            assert read.recv() == get_database_restore_root()
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+            assert not process.is_alive(), 'Startup worker did not exit'
+            process.close()
 
 
 def test_snapshot_survives_configuration_disappearing_before_migration(tmp_path, monkeypatch):
@@ -323,21 +350,79 @@ def test_snapshot_survives_configuration_disappearing_before_migration(tmp_path,
     wamf_paths._load_config.assert_not_called()
 
 
-def test_cli_migration_error_exits_nonzero_without_sensitive_traceback(tmp_path):
-    candidate = runtime_config(tmp_path)
+def _run_cli_migration_failure(root, *, external_root=None):
+    from wamf_paths import get_database_restore_root
+
+    candidate = runtime_config(root)
+    target = Path(candidate['storage']['database_path'])
     code = '''
+import sys
+from pathlib import Path
 from unittest.mock import patch
-import speciesid
-with patch('speciesid.load_runtime_config', return_value=CANDIDATE), \\
-     patch('speciesid.ensure_schema', side_effect=RuntimeError('PRIVATE SQL parameter')), \\
-     patch('speciesid.MqttRuntimeDiagnostics', side_effect=AssertionError('child created')):
-    speciesid.main()
+import wamf_paths
+from tests.storage_sandbox import writable_storage
+
+root = Path(sys.argv[1]).resolve(strict=True)
+target = Path(sys.argv[2])
+if len(sys.argv) > 3:
+    # Simulate a deployment default using only the synthetic external root.
+    wamf_paths.REPO_ROOT = Path(sys.argv[3]).resolve(strict=True)
+
+def fail_migration(path):
+    assert path == target
+    print(wamf_paths.get_database_restore_root(), flush=True)
+    raise RuntimeError('PRIVATE SQL parameter')
+
+with writable_storage(root):
+    assert target.is_relative_to(root)
+    assert wamf_paths.get_database_restore_root().is_relative_to(root)
+    import speciesid
+    with patch('speciesid.load_runtime_config', return_value=CANDIDATE), \\
+         patch('speciesid.ensure_schema', side_effect=fail_migration), \\
+         patch('speciesid.MqttRuntimeDiagnostics', side_effect=AssertionError('child created')):
+        speciesid.main()
 '''.replace('CANDIDATE', repr(candidate))
-    result = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT,
+    args = [sys.executable, '-B', '-c', code, str(root), str(target)]
+    if external_root is not None:
+        args.append(str(external_root))
+    with writable_storage(root):
+        restore_root = get_database_restore_root()
+    result = subprocess.run(args, cwd=ROOT,
                             capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 1
+    assert result.stdout.strip() == str(restore_root)
     assert 'startup refused' in result.stderr
     assert 'RuntimeError' in result.stderr
     assert 'PRIVATE' not in result.stderr + result.stdout
     assert 'Traceback' not in result.stderr
-    assert not Path(candidate['storage']['database_path']).exists()
+    assert not target.exists()
+    assert Path(f'{target}.lifecycle.lock').is_file()
+    assert not restore_root.exists()
+
+
+def test_cli_migration_error_exits_nonzero_without_sensitive_traceback(tmp_path):
+    with TemporaryDirectory(dir=tmp_path) as root:
+        _run_cli_migration_failure(Path(root))
+
+
+def test_cli_migration_failure_preserves_external_pending_restore_request(tmp_path):
+    with TemporaryDirectory(dir=tmp_path) as external, TemporaryDirectory(dir=tmp_path) as private:
+        external = Path(external)
+        with writable_storage(external):
+            target = external / 'active.db'
+            db.ensure_schema(target)
+            token = 'b' * 64
+            with operation_store(create=True) as store:
+                store.write({'record_version': 1, 'operation_id': store.identifier,
+                             'phase': 'confirmed', 'target': _target(target),
+                             'application': None, 'plan': {'confirmation_token': token}})
+                identifier = store.identifier
+            assert queue_restore_request(identifier, token, target)
+            assert read_restore_request()['status'] == 'queued'
+
+        before = {path: path.read_bytes() if path.is_file() else None for path in external.rglob('*')}
+        _run_cli_migration_failure(Path(private), external_root=external)
+        with writable_storage(external):
+            assert read_restore_request()['status'] == 'queued'
+        assert {path: path.read_bytes() if path.is_file() else None
+                for path in external.rglob('*')} == before

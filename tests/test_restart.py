@@ -90,6 +90,7 @@ def test_restart_never_signals_an_unrelated_launcher(monkeypatch):
     kill.assert_not_called()
 
 
+@pytest.mark.usefixtures('standalone_startup_storage')
 def test_watchdog_does_not_respawn_during_restart(monkeypatch):
     import speciesid
     monkeypatch.setattr(speciesid, 'config', {
@@ -148,6 +149,9 @@ import yaml
 
 root = Path(os.environ['WAMF_TEST_REPO'])
 sys.path.insert(0, str(root))
+import wamf_paths
+# A fresh/re-executed interpreter does not inherit pytest's storage patches.
+wamf_paths.REPO_ROOT = Path(os.environ['WHOSATMYFEEDER_CONFIG']).parent
 log_path = Path(os.environ['LIFECYCLE_LOG'])
 def records():
     return [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
