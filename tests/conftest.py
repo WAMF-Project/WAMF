@@ -36,6 +36,36 @@ def isolate_default_database_lifecycle(monkeypatch, tmp_path):
     monkeypatch.setattr(wamf_paths, 'DEFAULT_DATABASE_PATH', tmp_path / 'default.db')
 
 
+def _create_synthetic_default_config(root: Path) -> Path:
+    """Create a credential-free default config for tests without a workspace."""
+    root.mkdir(parents=True, exist_ok=True)
+    config_path = root / 'config.yml'
+    _create_config(config_path, frigate_url='http://127.0.0.1:9')
+    config = yaml.safe_load(config_path.read_text(encoding='utf-8'))
+    config['mqtt']['host'] = '127.0.0.1'
+    config['mqtt']['port'] = 9
+    config['admin'] = {'auth_enabled': False}
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
+
+    secrets_path = root / 'secrets.yml'
+    secrets_path.write_text(yaml.safe_dump({
+        'secrets_version': 1,
+        'admin': {'session_secret': 'synthetic-test-session-secret'},
+    }, sort_keys=False), encoding='utf-8')
+    secrets_path.chmod(0o600)
+    return config_path
+
+
+@pytest.fixture(autouse=True)
+def synthetic_default_configuration(monkeypatch, tmp_path_factory):
+    """Keep unbound tests and inherited child processes off deployment config."""
+    with TemporaryDirectory(dir=tmp_path_factory.getbasetemp(), prefix='synthetic-config-') as root:
+        config_path = _create_synthetic_default_config(Path(root))
+        monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(config_path))
+        monkeypatch.delenv('WAMF_SECRET_KEY', raising=False)
+        yield config_path
+
+
 @pytest.fixture
 def standalone_startup_storage(tmp_path, isolate_default_database_lifecycle):
     """Give real startup a private backup and restore namespace."""

@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -11,6 +11,7 @@ import pytest
 from PIL import Image
 
 import speciesid
+from tests.worker_subprocess import run_worker_scenario
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = REPO_ROOT / 'model.tflite'
@@ -504,6 +505,15 @@ def test_qualifying_detection_rechecks_existing_row_after_guard_acquisition(tmp_
 
 
 def test_media_guard_blocks_scan_until_archive_reference_commit(tmp_path):
+    run_worker_scenario(_media_guard_archive_contention, tmp_path)
+
+
+def test_archive_contention_releases_workers_before_restoring_patches_on_failure(tmp_path):
+    run_worker_scenario(_media_guard_archive_contention, tmp_path, "fail")
+
+
+def _media_guard_archive_contention(directory, fail_before_release=None):
+    tmp_path = Path(directory)
     fresh_db = tmp_path / "speciesid.db"
     speciesid.ensure_schema(fresh_db)
     event_id = "evt-precommit-window"
@@ -529,6 +539,8 @@ def test_media_guard_blocks_scan_until_archive_reference_commit(tmp_path):
             commit_waiting.set()
             if not allow_commit.wait(2):
                 raise AssertionError("test did not release the paused commit")
+            assert speciesid.DBPATH == fresh_db
+            assert speciesid.connect_db is connect_with_paused_commit
             self.connection.commit()
 
     def connect_with_paused_commit(database_path, row_factory=False):
@@ -557,13 +569,15 @@ def test_media_guard_blocks_scan_until_archive_reference_commit(tmp_path):
             )
         except BaseException as exc:
             errors.append(exc)
+            raise
 
     def scanner():
         try:
             scan_attempted.set()
             with speciesid.media_activity_guard(fresh_db):
+                assert speciesid.DBPATH == fresh_db
                 scan_entered.set()
-                with sqlite3.connect(fresh_db) as conn:
+                with closing(sqlite3.connect(fresh_db)) as conn:
                     observed_rows.extend(conn.execute(
                         "SELECT wamf_snapshot_path FROM detections "
                         "WHERE frigate_event = ?",
@@ -571,35 +585,49 @@ def test_media_guard_blocks_scan_until_archive_reference_commit(tmp_path):
                     ).fetchall())
         except BaseException as exc:
             errors.append(exc)
+            raise
 
-    with patch.object(speciesid, "DBPATH", fresh_db), patch.object(
-        speciesid, "config", {"bridge": {}}
-    ), patch.object(
-        speciesid, "connect_db", side_effect=connect_with_paused_commit
-    ), patch.object(
-        speciesid, "archive_snapshot", side_effect=archive_snapshot
-    ), patch.object(
-        speciesid, "archive_clip", return_value=None
-    ), patch.object(speciesid, "set_sublabel"), patch.object(
-        speciesid, "publish_new_species"
-    ), patch.object(speciesid, "post_observation_event"):
-        writer_thread = threading.Thread(target=writer)
-        writer_thread.start()
-        assert archive_created.wait(1)
-        assert commit_waiting.wait(1)
+    original_db = speciesid.DBPATH
+    failure = "synthetic assertion before releasing archive commit"
+    outcome = pytest.raises(AssertionError, match=failure) if fail_before_release else nullcontext()
+    with ExitStack() as patches:
+        patches.enter_context(patch.multiple(
+            speciesid, DBPATH=fresh_db, config={"bridge": {}},
+            connect_db=connect_with_paused_commit, archive_snapshot=archive_snapshot,
+            archive_clip=MagicMock(return_value=None), set_sublabel=MagicMock(),
+            publish_new_species=MagicMock(), post_observation_event=MagicMock(),
+        ))
+        started = []
+        with outcome:
+            try:
+                writer_thread = threading.Thread(target=writer, name="archive-writer")
+                writer_thread.start()
+                started.append(writer_thread)
+                assert archive_created.wait(1)
+                assert commit_waiting.wait(1)
 
-        scanner_thread = threading.Thread(target=scanner)
-        scanner_thread.start()
-        assert scan_attempted.wait(1)
-        assert not scan_entered.wait(0.05)
+                scanner_thread = threading.Thread(target=scanner, name="archive-scanner")
+                scanner_thread.start()
+                started.append(scanner_thread)
+                assert scan_attempted.wait(1)
+                assert not scan_entered.wait(0.05)
+                assert not fail_before_release, failure
+            finally:
+                allow_commit.set()
+                try:
+                    for worker in started:
+                        worker.join(2)
+                    running = [worker.name for worker in started if worker.is_alive()]
+                    assert not running, f"Archive contention workers did not exit: {running}"
+                except BaseException:
+                    # Keep the stubs installed until this disposable process exits.
+                    patches.pop_all()
+                    raise
+                if errors:
+                    raise BaseExceptionGroup("Archive contention worker failures", errors)
 
-        allow_commit.set()
-        writer_thread.join(2)
-        scanner_thread.join(2)
-
-    assert not writer_thread.is_alive()
-    assert not scanner_thread.is_alive()
-    assert errors == []
+    assert speciesid.DBPATH is original_db
+    assert speciesid.connect_db is real_connect_db
     assert scan_entered.is_set()
     assert observed_rows == [(str(snapshot_path),)]
 

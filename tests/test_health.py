@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,14 +15,36 @@ from app.health import (
 )
 
 
+def _reset_health_monitor_state(patches):
+    patches.setattr(health_module, "_detection_worker_enabled", None)
+    patches.setattr(health_module, "_previous_health_state", None)
+    patches.setattr(health_module, "_health_monitor_thread", None)
+
+
 @pytest.fixture(autouse=True)
 def reset_previous_health_state(monkeypatch):
-    monkeypatch.setattr(health_module, "_detection_worker_enabled", None)
-    health_module._previous_health_state = None
-    health_module._health_monitor_thread = None
-    yield
-    health_module._previous_health_state = None
-    health_module._health_monitor_thread = None
+    _reset_health_monitor_state(monkeypatch)
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["normal", "exceptional"])
+def test_health_monitor_state_restores_incoming_references(monkeypatch, fail):
+    previous_state, previous_thread = object(), object()
+    monkeypatch.setattr(health_module, "_previous_health_state", previous_state)
+    monkeypatch.setattr(health_module, "_health_monitor_thread", previous_thread)
+    failure = "synthetic health test failure"
+    outcome = pytest.raises(RuntimeError, match=failure) if fail else nullcontext()
+
+    with outcome, pytest.MonkeyPatch.context() as patches:
+        _reset_health_monitor_state(patches)
+        assert health_module._previous_health_state is None
+        assert health_module._health_monitor_thread is None
+        health_module._previous_health_state = "healthy"
+        health_module._health_monitor_thread = object()
+        if fail:
+            raise RuntimeError(failure)
+
+    assert health_module._previous_health_state is previous_state
+    assert health_module._health_monitor_thread is previous_thread
 
 
 def _health(state):

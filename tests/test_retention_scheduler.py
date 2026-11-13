@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,11 +25,12 @@ from app.retention_schedule import (
     RetentionScheduleError,
     parse_retention_schedule,
 )
+from tests.worker_subprocess import run_worker_scenario
 
 
 @pytest.fixture(autouse=True)
 def restore_signal_wakeup_fd():
-    # Child-process tests share pytest's process; do not leak their wakeup fd.
+    # The mocked scheduler scenarios still run in pytest's process.
     previous = retention_scheduler.signal.set_wakeup_fd(-1)
     try:
         yield
@@ -486,7 +488,43 @@ def _real_test_scheduler(work_tracker, jobs, shutdown_called):
     return scheduler
 
 
+@contextmanager
+def _scheduler_signal_request(request_shutdown, release):
+    failures = []
+
+    def run():
+        try:
+            request_shutdown()
+        except BaseException as exc:
+            failures.append(exc)
+            # If this was before SIGTERM, the parent deadline includes this traceback.
+            raise
+
+    requester = threading.Thread(target=run, name="scheduler-shutdown-request")
+    requester.start()
+    try:
+        yield
+    finally:
+        release.set()
+        requester.join(2)
+        assert not requester.is_alive(), "Scheduler shutdown requester did not exit"
+        if failures:
+            raise failures[0]
+
+
 def test_real_executor_active_work_finishes_within_shutdown_grace():
+    run_worker_scenario(_active_work_finishes_within_shutdown_grace)
+
+
+def test_scheduler_pre_signal_failure_is_reported_after_child_deadline():
+    message = "synthetic assertion before SIGTERM"
+    with pytest.raises(TimeoutError, match="Child killed and reaped") as error:
+        run_worker_scenario(_active_work_finishes_within_shutdown_grace, message, timeout=5)
+    assert f"AssertionError: {message}" in str(error.value)
+    assert "scheduler-shutdown-request" in str(error.value)
+
+
+def _active_work_finishes_within_shutdown_grace(failure=None):
     started = threading.Event()
     release = threading.Event()
     completed = threading.Event()
@@ -510,26 +548,28 @@ def test_real_executor_active_work_finishes_within_shutdown_grace():
 
     def request_shutdown():
         assert started.wait(2)
+        assert failure is None, failure
         os.kill(os.getpid(), retention_scheduler.signal.SIGTERM)
         assert shutdown_called.wait(2)
         release.set()
 
-    requester = threading.Thread(target=request_shutdown)
-    requester.start()
-    retention_scheduler.run_scheduler_child(
-        schedule_config(),
-        scheduler_factory=factory,
-        shutdown_grace_seconds=1,
-    )
-    requester.join(2)
+    with _scheduler_signal_request(request_shutdown, release):
+        retention_scheduler.run_scheduler_child(
+            schedule_config(),
+            scheduler_factory=factory,
+            shutdown_grace_seconds=1,
+        )
 
-    assert not requester.is_alive()
     assert completed.is_set()
     assert not scheduler_holder["scheduler"].running
     assert not future_job_ran.is_set()
 
 
 def test_real_executor_blocked_work_uses_bounded_force_exit_path():
+    run_worker_scenario(_blocked_work_uses_bounded_force_exit_path)
+
+
+def _blocked_work_uses_bounded_force_exit_path():
     started = threading.Event()
     release = threading.Event()
     completed = threading.Event()
@@ -559,19 +599,13 @@ def test_real_executor_blocked_work_uses_bounded_force_exit_path():
         forced.append(code)
         raise ForcedExit
 
-    requester = threading.Thread(target=request_shutdown)
-    requester.start()
-    try:
-        with pytest.raises(ForcedExit):
-            retention_scheduler.run_scheduler_child(
-                schedule_config(),
-                scheduler_factory=factory,
-                shutdown_grace_seconds=0,
-                force_exit=force_exit,
-            )
-    finally:
-        release.set()
-        requester.join(2)
+    with _scheduler_signal_request(request_shutdown, release), pytest.raises(ForcedExit):
+        retention_scheduler.run_scheduler_child(
+            schedule_config(),
+            scheduler_factory=factory,
+            shutdown_grace_seconds=0,
+            force_exit=force_exit,
+        )
 
     assert shutdown_called.is_set()
     assert forced == [0]
@@ -579,6 +613,10 @@ def test_real_executor_blocked_work_uses_bounded_force_exit_path():
 
 
 def test_real_executor_tracks_submitted_callback_before_entry():
+    run_worker_scenario(_tracks_submitted_callback_before_entry)
+
+
+def _tracks_submitted_callback_before_entry():
     blocker_started = threading.Event()
     release_blocker = threading.Event()
     queued_entered = threading.Event()
@@ -616,19 +654,13 @@ def test_real_executor_tracks_submitted_callback_before_entry():
         forced_while_queued.set()
         raise ForcedExit
 
-    requester = threading.Thread(target=request_shutdown)
-    requester.start()
-    try:
-        with pytest.raises(ForcedExit):
-            retention_scheduler.run_scheduler_child(
-                schedule_config(),
-                scheduler_factory=factory,
-                shutdown_grace_seconds=0,
-                force_exit=force_exit,
-            )
-    finally:
-        release_blocker.set()
-        requester.join(2)
+    with _scheduler_signal_request(request_shutdown, release_blocker), pytest.raises(ForcedExit):
+        retention_scheduler.run_scheduler_child(
+            schedule_config(),
+            scheduler_factory=factory,
+            shutdown_grace_seconds=0,
+            force_exit=force_exit,
+        )
 
     assert shutdown_called.is_set()
     assert forced_while_queued.is_set()

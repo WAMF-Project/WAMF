@@ -4,15 +4,19 @@ import hashlib
 import io
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from dataclasses import asdict, replace
 from enum import StrEnum
 from pathlib import Path
+from queue import SimpleQueue
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,6 +26,7 @@ from app import database_restore as restore
 from app import database_restore_storage as storage
 from app import db
 from app.db_inspection import DatabaseCompatibility
+from tests.storage_sandbox import writable_storage
 from tests.test_database_backup import manifest_for
 from tests.test_database_backup import package as write_package
 from tests.test_db_migrations import add_history, current_prebaseline, legacy_database
@@ -314,22 +319,164 @@ def test_symlinked_restore_root_rejected(backup, target, tmp_path):
     assert list(outside.iterdir()) == []
 
 
-def test_two_simultaneous_staging_operations(backup, target):
-    results = []
+def _staging_race_child(backup_id, target, fail_second_start):
+    results = SimpleQueue()
     gate = threading.Barrier(2)
+    entered = threading.Event()
 
-    def run():
-        gate.wait(timeout=5)
-        results.append(stage(backup, target))
+    def progress(identifier, phase):
+        if phase == restore.RestorePhase.STAGING:
+            # Both calls must have opened their own operation before either proceeds.
+            gate.wait(timeout=5)
 
-    threads = [threading.Thread(target=run) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=15)
-        assert not thread.is_alive()
-    assert len(results) == 2 and all(result.success for result in results)
-    assert results[0].operation_id != results[1].operation_id
+    def stage_backup():
+        entered.set()
+        try:
+            gate.wait(timeout=5)
+            results.put(restore.stage_restore_from_backup(backup_id, target, progress=progress))
+        except threading.BrokenBarrierError as exc:
+            results.put(exc)
+        except BaseException as exc:
+            results.put(exc)
+            gate.abort()
+            raise
+
+    threads = [threading.Thread(target=stage_backup, name=f'staging-race-{index}') for index in range(2)]
+
+    def run_workers():
+        started = []
+        try:
+            for thread in threads:
+                thread.start()
+                started.append(thread)
+        except BaseException:
+            gate.abort()
+            raise
+        finally:
+            deadline = time.monotonic() + 15
+            for thread in started:
+                thread.join(timeout=max(0, deadline - time.monotonic()))
+            running = [thread.name for thread in started if thread.is_alive()]
+            if running:
+                gate.abort()
+                raise TimeoutError(f'Restore staging workers did not exit: {running}')
+
+    if fail_second_start:
+        def fail_start():
+            assert entered.wait(5)
+            raise RuntimeError('synthetic second staging worker start failure')
+
+        abort = Mock(wraps=gate.abort)
+        join = Mock(wraps=threads[0].join)
+        with pytest.MonkeyPatch.context() as patches:
+            patches.setattr(gate, 'abort', abort)
+            patches.setattr(threads[0], 'join', join)
+            patches.setattr(threads[1], 'start', fail_start)
+            with pytest.raises(RuntimeError, match='synthetic second staging worker start failure'):
+                run_workers()
+        abort.assert_called_once_with()
+        join.assert_called_once()
+        assert 0 <= join.call_args.kwargs['timeout'] <= 15
+        assert [thread.ident is not None for thread in threads] == [True, False]
+        assert gate.broken and not threads[0].is_alive()
+        assert isinstance(results.get_nowait(), threading.BrokenBarrierError)
+        assert results.empty()
+        return []
+
+    run_workers()
+    outcomes = [results.get_nowait() for _ in threads]
+    failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    if failures:
+        raise BaseExceptionGroup('Restore staging workers failed', failures)
+    assert all(outcome.success for outcome in outcomes), outcomes
+    return [outcome.operation_id for outcome in outcomes]
+
+
+def _run_staging_race(backup, target, external_root, *, fail_second_start=False):
+    # Keep the root bound for the child's lifetime, including any failed joins.
+    code = """
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import wamf_paths
+from tests.storage_sandbox import bind_writable_storage
+
+root, target, external = (Path(arg).resolve(strict=True) for arg in sys.argv[1:4])
+assert target.is_relative_to(root)
+assert not (root.is_relative_to(external) or external.is_relative_to(root))
+# Make even a missing child override fall back to a synthetic root.
+wamf_paths.REPO_ROOT = external
+patches = pytest.MonkeyPatch()
+bind_writable_storage(root, patches)
+assert wamf_paths.REPO_ROOT == root
+assert wamf_paths.get_database_path().resolve() == target
+backup_root = wamf_paths.get_database_backup_root()
+restore_root = wamf_paths.get_database_restore_root()
+assert backup_root.resolve(strict=True).is_relative_to(root)
+assert restore_root.resolve().is_relative_to(root)
+assert (backup_root / sys.argv[4]).resolve(strict=True).is_relative_to(backup_root)
+
+from tests.test_database_restore import _staging_race_child
+
+print(json.dumps(_staging_race_child(sys.argv[5], target, sys.argv[6] == 'True')))
+"""
+    root = target.parent
+    config = root / 'staging-race.yml'
+    config.write_text(json.dumps({'storage': {'database_path': str(target)}}), encoding='utf-8')
+    env = dict(os.environ, WHOSATMYFEEDER_CONFIG=str(config))
+    env.pop('WAMF_SECRET_KEY', None)
+    process = subprocess.Popen(
+        [sys.executable, '-B', '-c', code, str(root), str(target), str(external_root),
+         backup.filename, backup.backup_id, str(fail_second_start)],
+        cwd=Path(__file__).resolve().parents[1], env=env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+    )
+    try:
+        output, errors = process.communicate(timeout=20)
+    except BaseException:
+        # Real staging launches validation subprocesses in this same process group.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+        raise
+    finally:
+        process.stdout.close()
+        process.stderr.close()
+    assert process.returncode == 0, errors
+    return json.loads(output)
+
+
+@pytest.fixture
+def external_staging_storage(tmp_path_factory):
+    external = tmp_path_factory.mktemp('external-staging')
+    with writable_storage(external):
+        root = wamf_paths.get_database_restore_root()
+        root.mkdir(parents=True)
+        (root / 'sentinel').write_bytes(b'synthetic external restore data')
+
+    def tree():
+        return {path.relative_to(external): path.read_bytes() if path.is_file() else None
+                for path in external.rglob('*')}
+
+    before = tree()
+    yield external
+    assert tree() == before
+
+
+def test_two_simultaneous_staging_operations(backup, target, external_staging_storage):
+    operations = _run_staging_race(backup, target, external_staging_storage)
+    assert len(operations) == 2 and operations[0] != operations[1]
+    for identifier in operations:
+        operation = record(identifier)
+        assert operation['phase'] == restore.RestorePhase.READY
+        assert operation['target']['path'] == str(target)
+
+
+def test_second_staging_worker_start_failure_joins_first(backup, target, external_staging_storage):
+    assert _run_staging_race(backup, target, external_staging_storage, fail_second_start=True) == []
+    assert not wamf_paths.get_database_restore_root().exists()
 
 
 def test_upload_size_and_cooperative_read_deadline(backup, target, monkeypatch):
