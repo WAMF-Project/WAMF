@@ -43,7 +43,7 @@ def test_load_config_uses_shared_config_path(monkeypatch, tmp_path):
         "config_version": 2,
         "frigate": {"frigate_url": "http://frigate:5000"},
     }
-    client_factory.assert_called_once_with("http://frigate:5000")
+    client_factory.assert_called_once_with("http://frigate:5000", frigate_config=speciesid.config['frigate'])
     assert speciesid.frigate_client is client_factory.return_value
 
 

@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from unittest.mock import Mock, call
 
 import pytest
@@ -90,7 +91,7 @@ def test_clip_streams_chunks_closes_response_and_reports_success(
     response = Mock()
     response.iter_content.return_value = [b"first", b"", b"second"]
     client = Mock()
-    client.stream_event_media.return_value = response
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     client_type = Mock(return_value=client)
     monkeypatch.setattr(archive_media, "FrigateClient", client_type)
 
@@ -99,7 +100,7 @@ def test_clip_streams_chunks_closes_response_and_reports_success(
         "event-456",
     )
 
-    client_type.assert_called_once_with("http://configured-frigate:5000")
+    client_type.assert_called_once_with("http://configured-frigate:5000", frigate_config=None)
     client.stream_event_media.assert_called_once_with("event-456", "clip.mp4")
     response.iter_content.assert_called_once_with(chunk_size=8192)
     response.close.assert_called_once_with()
@@ -120,9 +121,8 @@ def test_clip_http_status_failure_retries_ten_times(
 ):
     _, clips, _, system_event = archive_paths
     client = Mock()
-    client.stream_event_media.side_effect = FrigateError(
-        "not ready",
-        status_code=503,
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(
+        error=FrigateError("not ready", status_code=503),
     )
     monkeypatch.setattr(
         archive_media,
@@ -162,7 +162,9 @@ def test_clip_transport_failure_is_immediate(
 ):
     _, clips, _, system_event = archive_paths
     client = Mock()
-    client.stream_event_media.side_effect = FrigateError("connection refused")
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(
+        error=FrigateError("connection refused"),
+    )
     monkeypatch.setattr(
         archive_media,
         "FrigateClient",
@@ -197,7 +199,7 @@ def test_clip_iteration_failure_closes_and_retains_partial_file(
 
     response.iter_content.side_effect = failing_chunks
     client = Mock()
-    client.stream_event_media.return_value = response
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     monkeypatch.setattr(
         archive_media,
         "FrigateClient",
@@ -223,7 +225,7 @@ def test_clip_write_failure_closes_and_retains_partial_file(
     response = Mock()
     response.iter_content.return_value = [b"partial data"]
     client = Mock()
-    client.stream_event_media.return_value = response
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     monkeypatch.setattr(
         archive_media,
         "FrigateClient",
@@ -253,3 +255,73 @@ def test_clip_write_failure_closes_and_retains_partial_file(
     system_event.assert_not_called()
     assert "Clip archive file error: disk full" in caplog.text
     assert (clips / "event-456.mp4").read_bytes() == b"partial data"
+
+
+@contextmanager
+def media_context(response=None, *, error=None):
+    if error is not None:
+        raise error
+    try:
+        yield response
+    finally:
+        response.close()
+
+
+def test_snapshot_connection_failure_preserves_existing_file(archive_paths, monkeypatch):
+    snapshots, _, _, _ = archive_paths
+    destination = snapshots / 'event-123.jpg'
+    destination.write_bytes(b'existing snapshot')
+    client = Mock()
+    client.get_event_snapshot.side_effect = FrigateError('snapshot unavailable')
+    monkeypatch.setattr(archive_media, 'FrigateClient', Mock(return_value=client))
+    assert archive_media.archive_snapshot('http://fixture', 'event-123') is None
+    assert destination.read_bytes() == b'existing snapshot'
+
+
+def test_clip_404_then_success_enters_each_context(archive_paths, monkeypatch):
+    _, clips, _, events = archive_paths
+    destination = clips / 'event-456.mp4'
+    destination.write_bytes(b'existing clip')
+    response = Mock()
+    response.iter_content.return_value = [b'new clip']
+    client = Mock()
+    client.stream_event_media.side_effect = [
+        media_context(error=FrigateError('not ready', status_code=404)),
+        media_context(response),
+    ]
+    monkeypatch.setattr(archive_media, 'FrigateClient', Mock(return_value=client))
+    def wait(seconds):
+        assert destination.read_bytes() == b'existing clip'
+
+    sleep = Mock(side_effect=wait)
+    monkeypatch.setattr(archive_media.time, 'sleep', sleep)
+    assert archive_media.archive_clip('http://fixture', 'event-456') == str(destination)
+    assert destination.read_bytes() == b'new clip'
+    assert client.stream_event_media.call_count == 2
+    sleep.assert_called_once_with(2)
+    response.close.assert_called_once()
+    assert events.call_args_list == [
+        call('WARN', 'ARCHIVE', 'Clip not ready yet (attempt 1) for event event-456'),
+        call('INFO', 'ARCHIVE', 'Archived clip successfully for event event-456'),
+    ]
+
+
+def test_clip_midstream_http_status_does_not_retry(archive_paths, monkeypatch):
+    _, clips, _, _ = archive_paths
+    response = Mock()
+
+    def chunks(**kwargs):
+        yield b'partial'
+        raise FrigateError('stream failed', status_code=413)
+
+    response.iter_content.side_effect = chunks
+    client = Mock()
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
+    monkeypatch.setattr(archive_media, 'FrigateClient', Mock(return_value=client))
+    sleep = Mock()
+    monkeypatch.setattr(archive_media.time, 'sleep', sleep)
+    assert archive_media.archive_clip('http://fixture', 'event-456') is None
+    client.stream_event_media.assert_called_once()
+    sleep.assert_not_called()
+    response.close.assert_called_once()
+    assert (clips / 'event-456.mp4').read_bytes() == b'partial'

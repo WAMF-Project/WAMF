@@ -498,7 +498,8 @@ def _process_qualifying_detection(
                 )
                 wamf_clip_path = archive_clip(
                     frigate_url,
-                    frigate_event
+                    frigate_event,
+                    frigate_config=(config or {}).get('frigate'),
                 )
 
                 cursor.execute(
@@ -988,7 +989,7 @@ def load_config():
 
     config = load_runtime_config()
 
-    frigate_client = FrigateClient(config['frigate']['frigate_url'])
+    frigate_client = FrigateClient(config['frigate']['frigate_url'], frigate_config=config.get('frigate'))
 
 
 def configure_worker_runtime(runtime_config, database_path):
@@ -1001,7 +1002,8 @@ def configure_worker_runtime(runtime_config, database_path):
     config = deepcopy(runtime_config)
     config.setdefault('storage', {})['database_path'] = str(database_path)
     DBPATH = database_path
-    frigate_client = FrigateClient(config.get('frigate', {}).get('frigate_url') or '')
+    frigate_client = FrigateClient(config.get('frigate', {}).get('frigate_url') or '',
+                                   frigate_config=config.get('frigate'))
     webui.configure_runtime(config, database_path)
 
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from app.config_normalization import normalize_config
+from app.frigate_settings import CLIP_DOWNLOAD_LIMIT_MESSAGE, clip_download_limit_bytes
 from app.model_catalogue import ModelCatalogueError
 from app.model_registry import ModelSelectionError, selected_catalogue_artifact
 from app.retention_schedule import RetentionScheduleError, parse_retention_schedule
@@ -134,6 +135,12 @@ def _validate_frigate(config, errors, readiness_issues, *, connection_only=False
 
     if connection_only:
         return
+
+    try:
+        clip_download_limit_bytes(frigate)
+    except ValueError:
+        errors.append(ValidationIssue('frigate.clip_download_limit_mib',
+                                      CLIP_DOWNLOAD_LIMIT_MESSAGE))
 
     cameras = frigate.get("camera")
     if cameras is None or cameras == []:

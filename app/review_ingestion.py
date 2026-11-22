@@ -2,11 +2,11 @@
 
 import json
 import math
-import re
 from contextlib import contextmanager
 
 from app import review_repository as repository
 from app.db import connect_db
+from app.frigate_identifiers import valid_identifier
 from app.terminal_evidence import evidence_hint, ready, remember_hint, terminal_complete
 
 MAX_PAYLOAD_BYTES = 1024 * 1024
@@ -17,8 +17,8 @@ class ReviewInputError(ValueError):
     """A malformed payload, with no remote text in its diagnostic."""
 
 
-def identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}', value):
+def identifier(value, *, allow_dot_segments=True):
+    if not valid_identifier(value, allow_dot_segments=allow_dot_segments):
         raise ReviewInputError('invalid_identifier')
     return value
 
@@ -64,7 +64,7 @@ def normalize_review(value, *, ended=False):
     members = data.get('detections')
     if not isinstance(members, list) or len(members) > MAX_MEMBERS:
         raise ReviewInputError('invalid_membership')
-    members = tuple(dict.fromkeys(identifier(item) for item in members))
+    members = tuple(dict.fromkeys(identifier(item, allow_dot_segments=False) for item in members))
     # Context is deliberately not persisted or used as independent evidence.
     for field in ('objects', 'verified_objects', 'sub_labels', 'zones'):
         items = data.get(field, [])
@@ -73,7 +73,7 @@ def normalize_review(value, *, ended=False):
         for item in items:
             if not isinstance(item, str) or len(item) > 256 or not item.isprintable():
                 raise ReviewInputError('invalid_context')
-    return {'review_id': identifier(value.get('id')), 'camera_name': identifier(value.get('camera')),
+    return {'review_id': identifier(value.get('id'), allow_dot_segments=False), 'camera_name': identifier(value.get('camera')),
             'start_time': start, 'end_time': end, 'severity': severity, 'members': members}
 
 
@@ -88,7 +88,7 @@ def normalize_event(value, *, ended=False):
             raise ReviewInputError('invalid_interval')
     if ended and end is None:
         raise ReviewInputError('missing_end')
-    return {'event_id': identifier(value.get('id')), 'camera_name': identifier(value.get('camera')),
+    return {'event_id': identifier(value.get('id'), allow_dot_segments=False), 'camera_name': identifier(value.get('camera')),
             'label': identifier(value.get('label')), 'start_time': start, 'end_time': end}
 
 

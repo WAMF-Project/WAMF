@@ -18,6 +18,7 @@ from app.review_ingestion import ingest_event, ingest_review, metadata_connectio
 from app.review_reconciliation import ReviewReconciler
 from app.terminal_classification import MAX_ATTEMPTS, TerminalClassifier
 from app.terminal_evidence import TerminalEvidenceError, TerminalImage, decode_revision
+from tests.frigate_http_mock import assert_legacy_call, mock_request
 from tests.test_review_ingestion import (
     envelope,
     event_row,
@@ -333,15 +334,15 @@ def test_cache_is_bounded_and_never_substitutes_other_event_or_camera(database):
 
 def test_snapshot_download_limits_stream_and_closes_response():
     client = FrigateClient('http://fixture')
-    response = Mock(status_code=200)
+    response = Mock(status_code=200, headers={})
     response.iter_content.return_value = [b'image']
-    with patch('app.frigate_client.requests.get', return_value=response) as get:
+    with mock_request( return_value=response) as get:
         assert client.get_event_snapshot('e1', crop=True, quality=95, max_bytes=8) == b'image'
-    get.assert_called_once_with('http://fixture/api/events/e1/snapshot.jpg', params={'crop': 1, 'quality': 95},
+    assert_legacy_call(get, 'http://fixture/api/events/e1/snapshot.jpg', params={'crop': 1, 'quality': 95},
                                timeout=(2, 2), stream=True, allow_redirects=False)
     response.close.assert_called_once()
     response.iter_content.return_value = [b'too-large']
-    with patch('app.frigate_client.requests.get', return_value=response), pytest.raises(FrigateError):
+    with mock_request( return_value=response), pytest.raises(FrigateError):
         client.get_event_snapshot('e1', max_bytes=2)
 
 

@@ -4,11 +4,16 @@ import json
 import math
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from threading import Lock
 from urllib.parse import quote
 
 import requests
 
+from app.frigate_identifiers import valid_identifier
+from app.frigate_settings import clip_download_limit_bytes
+from app.frigate_transport import FrigateTransportError
+from app.frigate_transport import request as frigate_request
 from app.terminal_evidence import (
     IneligibleEvent,
     TerminalEvidenceError,
@@ -46,6 +51,40 @@ class FrigateReviewError(FrigateError):
     def __init__(self, code, status_code=None):
         super().__init__('Frigate review reconciliation failed', status_code=status_code)
         self.code = code
+
+
+def _transport_status(error, *, size_status=None):
+    """Only HTTP failures inherit the upstream status; local failures do not."""
+    if error.code == 'http_error':
+        return error.status_code
+    return size_status if error.code == 'too_large' else None
+
+
+def _media_error(error):
+    return FrigateError('Frigate media request failed',
+                        status_code=_transport_status(error, size_status=413))
+
+
+class _MediaResponse:
+    """Bounded media view valid only inside its client's owning context."""
+
+    def __init__(self, response):
+        self._response = response
+        self._closed = False
+        self.status_code = response.status_code
+
+    def iter_content(self, chunk_size=65536):
+        try:
+            chunks = self._response.iter_chunks(chunk_size)
+            while True:
+                if self._closed:
+                    raise FrigateError('Frigate media response is closed')
+                try:
+                    yield next(chunks)
+                except StopIteration:
+                    return
+        except FrigateTransportError as error:
+            raise _media_error(error) from None
 
 
 def nonnegative_number(value):
@@ -88,8 +127,9 @@ def normalize_camera_stats(payload):
 class FrigateClient:
     """Client for the subset of the Frigate HTTP API currently used by WAMF."""
 
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, *, frigate_config=None):
         self.base_url = base_url.rstrip("/")
+        self._clip_download_limit_bytes = clip_download_limit_bytes(frigate_config)
         self._snapshot_cache = OrderedDict()
         self._snapshot_cache_lock = Lock()
 
@@ -161,32 +201,28 @@ class FrigateClient:
         return TerminalImage(content, frame_time, 'event_snapshot_after_end', source)
 
     def _event_url(self, event_id: str, resource: str) -> str:
-        return f"{self.base_url}/api/events/{event_id}/{resource}"
+        if not valid_identifier(event_id):
+            raise FrigateError('Invalid Frigate event identifier', status_code=400)
+        return f"{self.base_url}/api/events/{quote(event_id, safe='')}/{resource}"
 
     def _review_request(self, resource, *, params=None):
-        response = None
         deadline = time.monotonic() + 5
         try:
-            response = requests.get(f'{self.base_url}/api/{resource}', params=params,
-                                    timeout=(2, 2), stream=True, allow_redirects=False)
-            if response.status_code != 200:
-                raise FrigateReviewError('http_error', response.status_code)
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=8192):
-                body.extend(chunk)
-                if len(body) > 1024 * 1024 or time.monotonic() > deadline:
-                    raise FrigateReviewError('unexpected_response')
+            with frigate_request('GET', f'{self.base_url}/api/{resource}', params=params,
+                                 timeout=(2, 2), max_bytes=1024 * 1024) as response:
+                body = bytearray()
+                for chunk in response.iter_chunks(8192):
+                    body.extend(chunk)
+                    if time.monotonic() > deadline:
+                        raise FrigateReviewError('unexpected_response')
             try:
                 return json.loads(body)
             except (ValueError, UnicodeError, RecursionError):
                 raise FrigateReviewError('unexpected_response') from None
-        except requests.exceptions.Timeout:
-            raise FrigateReviewError('timeout') from None
-        except requests.exceptions.RequestException:
-            raise FrigateReviewError('connection_error') from None
-        finally:
-            if response is not None:
-                response.close()
+        except FrigateTransportError as exc:
+            code = exc.code if exc.code in ('timeout', 'connection_error') else (
+                'http_error' if exc.code == 'http_error' else 'unexpected_response')
+            raise FrigateReviewError(code, _transport_status(exc)) from None
 
     def list_reviews(self, camera, *, after=0.000001, before=None, limit=100):
         params = {'cameras': camera, 'after': after, 'limit': limit}
@@ -204,6 +240,8 @@ class FrigateClient:
 
     def get_review(self, review_id):
         """Modern singular lookup, falling back to the older review_ids API."""
+        if not valid_identifier(review_id):
+            raise FrigateReviewError('invalid_identifier')
         try:
             row = self._review_request(f'review/{quote(review_id, safe="")}')
         except FrigateReviewError as exc:
@@ -227,6 +265,8 @@ class FrigateClient:
 
     def get_review_for_event(self, event_id, *, camera, start_time, end_time=None):
         """Explicit membership only. Interval fallback never invents a grouping."""
+        if not valid_identifier(event_id):
+            raise FrigateReviewError('invalid_identifier')
         try:
             row = self._review_request(f'review/event/{quote(event_id, safe="")}')
         except FrigateReviewError as exc:
@@ -252,6 +292,8 @@ class FrigateClient:
         return row
 
     def get_tracked_event(self, event_id):
+        if not valid_identifier(event_id):
+            raise FrigateReviewError('invalid_identifier')
         try:
             row = self._review_request(f'events/{quote(event_id, safe="")}')
         except FrigateReviewError as exc:
@@ -284,20 +326,15 @@ class FrigateClient:
 
     def set_event_sub_label(self, event_id: str, sub_label: str) -> None:
         """Set an event sublabel using Frigate's existing JSON payload format."""
-        # Frigate currently limits sublabels to 20 characters.
-        sub_label = sub_label[:20]
+        url = self._event_url(event_id, 'sub_label')
         try:
-            response = requests.post(
-                self._event_url(event_id, "sub_label"),
-                data=json.dumps({"subLabel": sub_label}),
-                headers={"Content-Type": "application/json"},
-                timeout=2,
-            )
-            self._require_ok(response, "sublabel update")
-        except FrigateError:
-            raise
-        except requests.exceptions.RequestException as exc:
-            raise FrigateError("Frigate sublabel update request failed") from exc
+            with frigate_request('POST', url, data=json.dumps({'subLabel': sub_label[:20]}),
+                                 headers={'Content-Type': 'application/json'},
+                                 timeout=2, max_bytes=None):
+                pass
+        except FrigateTransportError as exc:
+            raise FrigateError('Frigate sublabel update request failed',
+                               status_code=_transport_status(exc)) from None
 
     def get_event_snapshot(
         self,
@@ -307,127 +344,79 @@ class FrigateClient:
         quality: int | None = None,
         max_bytes: int | None = None,
     ) -> bytes:
-        """Return snapshot bytes, preserving current cropped/uncropped timeouts."""
+        """Return at most four MiB of snapshot bytes."""
+        url = self._event_url(event_id, 'snapshot.jpg')
         params = {}
         if crop:
-            params["crop"] = 1
+            params['crop'] = 1
         if quality is not None:
-            params["quality"] = quality
-
-        response = None
+            params['quality'] = quality
         try:
-            if max_bytes is not None:
-                response = requests.get(
-                    self._event_url(event_id, "snapshot.jpg"), params=params or None,
-                    timeout=(2, 2), stream=True, allow_redirects=False,
-                )
-                self._require_ok(response, 'snapshot request')
-                body = bytearray()
-                deadline = time.monotonic() + 5
-                for chunk in response.iter_content(chunk_size=8192):
-                    body.extend(chunk)
-                    if len(body) > max_bytes or time.monotonic() > deadline:
-                        raise FrigateError('Frigate snapshot response exceeds limits', status_code=413)
-                return bytes(body)
-            response = requests.get(
-                self._event_url(event_id, "snapshot.jpg"),
-                params=params or None,
-                timeout=2 if crop else 10,
-            )
-            self._require_ok(response, "snapshot request")
-        except FrigateError:
-            raise
-        except requests.exceptions.RequestException as exc:
-            raise FrigateError("Frigate snapshot request failed") from exc
-        finally:
-            if max_bytes is not None and response is not None:
-                response.close()
-
-        return response.content
+            with frigate_request('GET', url, params=params or None,
+                                 timeout=(2, 2) if max_bytes is not None else (2 if crop else 10),
+                                 max_bytes=min(max_bytes, 4 * 1024 * 1024)
+                                 if max_bytes is not None else 4 * 1024 * 1024) as response:
+                if max_bytes is not None:
+                    # Preserve the historical between-chunk safeguard. Blocking
+                    # DNS/socket reads can still exceed it (S1A.2).
+                    deadline = time.monotonic() + 5
+                    body = bytearray()
+                    for chunk in response.iter_chunks(8192):
+                        body.extend(chunk)
+                        if time.monotonic() > deadline:
+                            raise FrigateError('Frigate snapshot response exceeds limits', status_code=413)
+                    return bytes(body)
+                return response.read()
+        except FrigateTransportError as exc:
+            raise FrigateError('Frigate snapshot request failed',
+                               status_code=_transport_status(exc, size_status=413)) from None
 
     def stream_event_media(
         self,
         event_id: str,
         media_name: str,
         *, timeout=None,
-    ) -> requests.Response:
-        """Return a streaming response for Frigate event media."""
+    ):
+        """Return an owning context with bounded iter_content() consumption."""
+        url = self._event_url(event_id, media_name)
         timeout = timeout if timeout is not None else (30 if media_name == "clip.mp4" else 5)
-        try:
-            response = requests.get(
-                self._event_url(event_id, media_name),
-                stream=True,
-                timeout=timeout,
-            )
-            try:
-                self._require_ok(response, "media request")
-            except FrigateError:
-                response.close()
-                raise
-        except FrigateError:
-            raise
-        except requests.exceptions.RequestException as exc:
-            raise FrigateError("Frigate media request failed") from exc
+        limit = self._clip_download_limit_bytes if media_name == 'clip.mp4' else 4 * 1024 * 1024
 
-        return response
+        @contextmanager
+        def media_context():
+            try:
+                with frigate_request('GET', url, max_bytes=limit, timeout=timeout) as response:
+                    media = _MediaResponse(response)
+                    try:
+                        yield media
+                    finally:
+                        media._closed = True
+            except FrigateTransportError as exc:
+                raise _media_error(exc) from None
+
+        return media_context()
 
     def check_api_connection(self) -> str:
-        """Return a safe diagnostic code from one bounded-size API request.
-
-        The caller owns the wall-clock deadline (including DNS and reads).
-        Never expose the potentially credential-bearing URL or response body.
-        """
-        response = None
+        """Return a safe diagnostic from one bounded API request."""
         try:
-            response = requests.get(
-                f"{self.base_url}/api/", timeout=(2, 2), stream=True,
-                allow_redirects=False, verify=True,
-            )
-            status = response.status_code
-            if status in (401, 403):
-                return "auth_rejected"
-            if 300 <= status < 400:
-                return "redirect"
-            if status != 200:
-                return "http_error"
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=256):
-                body.extend(chunk)
-                if len(body) > 1024:
-                    return "unexpected_response"
-            return "success" if bytes(body).strip() == (
-                b"Frigate is running. Alive and healthy!"
-            ) else "unexpected_response"
-        except requests.exceptions.SSLError:
-            return "tls_error"
-        except requests.exceptions.Timeout:
-            return "timeout"
-        except requests.exceptions.RequestException:
-            return "connection_error"
-        finally:
-            if response is not None:
-                response.close()
+            with frigate_request('GET', f'{self.base_url}/api/', timeout=(2, 2),
+                                 max_bytes=1024) as response:
+                body = b''.join(response.iter_chunks(256))
+            return ('success' if body.strip() == b'Frigate is running. Alive and healthy!'
+                    else 'unexpected_response')
+        except FrigateTransportError as exc:
+            if exc.status_code in (401, 403):
+                return 'auth_rejected'
+            if exc.status_code is not None and 300 <= exc.status_code < 400:
+                return 'redirect'
+            return exc.code if exc.code in ('tls_error', 'timeout', 'connection_error', 'http_error') else 'unexpected_response'
 
     def get_camera_inventory(self) -> list[dict]:
-        """Fetch one config response and retain only camera presentation fields."""
-        response = None
+        """Fetch one bounded config response and retain camera presentation fields."""
         try:
-            response = requests.get(
-                f"{self.base_url}/api/config", timeout=(2, 2), stream=True,
-                allow_redirects=False, verify=True,
-            )
-            status = response.status_code
-            if status in (401, 403):
-                raise FrigateDiscoveryError("auth_rejected")
-            if 300 <= status < 400:
-                raise FrigateDiscoveryError("redirect")
-            if status != 200:
-                raise FrigateDiscoveryError("http_error")
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=8192):
-                body.extend(chunk)
-                if len(body) > 4 * 1024 * 1024:
-                    raise FrigateDiscoveryError("unexpected_response")
+            with frigate_request('GET', f'{self.base_url}/api/config', timeout=(2, 2),
+                                 max_bytes=4 * 1024 * 1024) as response:
+                body = response.read()
             try:
                 config = json.loads(body)
             except (ValueError, UnicodeError, RecursionError) as exc:
@@ -458,58 +447,35 @@ class FrigateClient:
                     "detection_enabled": detection if isinstance(detection, bool) else None,
                 })
             return inventory
-        except requests.exceptions.SSLError as exc:
-            raise FrigateDiscoveryError("tls_error") from exc
-        except requests.exceptions.Timeout as exc:
-            raise FrigateDiscoveryError("timeout") from exc
-        except requests.exceptions.RequestException as exc:
-            raise FrigateDiscoveryError("connection_error") from exc
-        finally:
-            if response is not None:
-                response.close()
+        except FrigateTransportError as exc:
+            raise FrigateDiscoveryError(self._discovery_code(exc)) from None
+
+    @staticmethod
+    def _discovery_code(exc):
+        if exc.status_code in (401, 403):
+            return 'auth_rejected'
+        if exc.status_code is not None and 300 <= exc.status_code < 400:
+            return 'redirect'
+        return exc.code if exc.code in ('tls_error', 'timeout', 'connection_error', 'http_error') else 'unexpected_response'
 
     def get_camera_stats(self) -> dict:
-        """One bounded HTTP read; the observation worker owns the hard deadline."""
-        response = None
+        """Fetch one bounded camera status response."""
         try:
-            response = requests.get(
-                f'{self.base_url}/api/stats', timeout=(2, 2), stream=True,
-                allow_redirects=False, verify=True,
-            )
-            status = response.status_code
-            if status in (401, 403):
-                raise FrigateDiscoveryError('auth_rejected')
-            if 300 <= status < 400:
-                raise FrigateDiscoveryError('redirect')
-            if status != 200:
-                raise FrigateDiscoveryError('http_error')
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=8192):
-                body.extend(chunk)
-                if len(body) > 4 * 1024 * 1024:
-                    raise FrigateDiscoveryError('unexpected_response')
+            with frigate_request('GET', f'{self.base_url}/api/stats', timeout=(2, 2),
+                                 max_bytes=4 * 1024 * 1024) as response:
+                body = response.read()
             try:
                 return normalize_camera_stats(json.loads(body))
             except (ValueError, UnicodeError, RecursionError):
                 raise FrigateDiscoveryError('unexpected_response') from None
-        except requests.exceptions.SSLError:
-            raise FrigateDiscoveryError('tls_error') from None
-        except requests.exceptions.Timeout:
-            raise FrigateDiscoveryError('timeout') from None
-        except requests.exceptions.RequestException:
-            raise FrigateDiscoveryError('connection_error') from None
-        finally:
-            if response is not None:
-                response.close()
+        except FrigateTransportError as exc:
+            raise FrigateDiscoveryError(self._discovery_code(exc)) from None
 
     def get_version(self) -> str:
-        """Return the Frigate version response body."""
+        """Return the bounded Frigate version response body."""
         try:
-            response = requests.get(f"{self.base_url}/api/version", timeout=5)
-            self._require_ok(response, "version request")
-        except FrigateError:
-            raise
-        except requests.exceptions.RequestException as exc:
-            raise FrigateError("Frigate version request failed") from exc
-
-        return response.text
+            with frigate_request('GET', f'{self.base_url}/api/version', timeout=5,
+                                 max_bytes=1024) as response:
+                return response.read().decode('utf-8', errors='replace')
+        except FrigateTransportError as exc:
+            raise FrigateError('Frigate version request failed', status_code=_transport_status(exc)) from None

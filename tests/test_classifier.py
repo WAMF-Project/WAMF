@@ -383,7 +383,7 @@ def test_live_archive_guard_starts_after_classification_and_ends_at_commit(tmp_p
         events.append("archive_snapshot")
         return "snapshot.jpg"
 
-    def archive_clip(*args):
+    def archive_clip(*args, **kwargs):
         assert guard_active
         events.append("archive_clip")
         return "clip.mp4"

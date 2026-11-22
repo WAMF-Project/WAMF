@@ -1,9 +1,11 @@
 import logging
 import time
+from contextlib import ExitStack
 
 import requests
 
 from app.frigate_client import FrigateClient, FrigateError
+from app.frigate_identifiers import valid_identifier
 from app.system_events import log_system_event
 from wamf_paths import ensure_storage_paths, get_clips_path, get_snapshots_path
 
@@ -15,6 +17,8 @@ def archive_snapshot(
     frigate_event: str
 ) -> str | None:
 
+    if not valid_identifier(frigate_event):
+        return None
     ensure_storage_paths()
 
     destination = (
@@ -24,10 +28,7 @@ def archive_snapshot(
 
     try:
 
-        snapshot = FrigateClient(frigate_url).get_event_snapshot(
-            frigate_event
-        )
-
+        snapshot = FrigateClient(frigate_url).get_event_snapshot(frigate_event)
         with open(destination, "wb") as f:
             f.write(snapshot)
 
@@ -58,9 +59,12 @@ def archive_snapshot(
 
 def archive_clip(
     frigate_url: str,
-    frigate_event: str
+    frigate_event: str,
+    *, frigate_config=None,
 ) -> str | None:
 
+    if not valid_identifier(frigate_event):
+        return None
     ensure_storage_paths()
 
     destination = (
@@ -70,76 +74,70 @@ def archive_clip(
 
     try:
 
-        client = FrigateClient(frigate_url)
+        with ExitStack() as responses:
+            client = FrigateClient(frigate_url, frigate_config=frigate_config)
 
-        for attempt in range(10):
+            for attempt in range(10):
 
-            try:
-                response = client.stream_event_media(
+                try:
+                    response = responses.enter_context(client.stream_event_media(
+                        frigate_event,
+                        "clip.mp4",
+                    ))
+                    break
+                except FrigateError as e:
+                    if e.status_code is None:
+                        raise
+                    status_code = e.status_code
+
+                logger.info(
+                    "Clip not ready yet for event %s (attempt %s)",
                     frigate_event,
-                    "clip.mp4",
+                    attempt + 1,
                 )
-                break
-            except FrigateError as e:
-                if e.status_code is None:
-                    raise
-                status_code = e.status_code
 
-            logger.info(
-                "Clip not ready yet for event %s (attempt %s)",
-                frigate_event,
-                attempt + 1,
-            )
+                log_system_event(
+                    "WARN",
+                    "ARCHIVE",
+                    f"Clip not ready yet "
+                    f"(attempt {attempt + 1}) "
+                    f"for event {frigate_event}"
+                )
 
-            log_system_event(
-                "WARN",
-                "ARCHIVE",
-                f"Clip not ready yet "
-                f"(attempt {attempt + 1}) "
-                f"for event {frigate_event}"
-            )
+                time.sleep(2)
 
-            time.sleep(2)
+            else:
 
-        else:
+                logger.error(
+                    "Clip download failed for event %s: %s",
+                    frigate_event,
+                    status_code,
+                )
 
-            logger.error(
-                "Clip download failed for event %s: %s",
-                frigate_event,
-                status_code,
-            )
+                log_system_event(
+                    "ERROR",
+                    "ARCHIVE",
+                    f"Clip archive failed "
+                    f"for event {frigate_event}"
+                )
 
-            log_system_event(
-                "ERROR",
-                "ARCHIVE",
-                f"Clip archive failed "
-                f"for event {frigate_event}"
-            )
+                return None
 
-            return None
-
-        try:
             with open(destination, "wb") as f:
-
-                for chunk in response.iter_content(
-                    chunk_size=8192
-                ):
-
+                for chunk in response.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
-        finally:
-            response.close()
 
-        logger.info("Archived clip: %s", destination)
+            logger.info("Archived clip: %s", destination)
 
-        log_system_event(
-            "INFO",
-            "ARCHIVE",
-            f"Archived clip successfully "
-            f"for event {frigate_event}"
-        )
+            log_system_event(
+                "INFO",
+                "ARCHIVE",
+                f"Archived clip successfully "
+                f"for event {frigate_event}"
+            )
 
-        return str(destination)
+            return str(destination)
 
     except (FrigateError, requests.exceptions.RequestException) as e:
 
@@ -162,11 +160,13 @@ def archive_representative(client, event_id, stop):
     """
     from pathlib import Path
 
+    if not valid_identifier(event_id):
+        return (None, None)
     ensure_storage_paths()
     paths = []
-    for root, suffix, media_name, limit in (
-        (get_snapshots_path(), '.jpg', 'snapshot.jpg', 4 * 1024 * 1024),
-        (get_clips_path(), '.mp4', 'clip.mp4', 64 * 1024 * 1024),
+    for root, suffix, media_name in (
+        (get_snapshots_path(), '.jpg', 'snapshot.jpg'),
+        (get_clips_path(), '.mp4', 'clip.mp4'),
     ):
         destination = root / f'{event_id}{suffix}'
         temporary = Path(str(destination) + '.pending')
@@ -177,21 +177,18 @@ def archive_representative(client, event_id, stop):
             if destination.is_file():
                 paths.append(str(destination))
                 continue
-            response = client.stream_event_media(event_id, media_name, timeout=(2, 2))
-            try:
+            with client.stream_event_media(event_id, media_name, timeout=(2, 2)) as response:
                 deadline, size = time.monotonic() + 5, 0
                 with temporary.open('wb') as stream:
                     for chunk in response.iter_content(chunk_size=65536):
                         size += len(chunk)
-                        if stop.is_set() or size > limit or time.monotonic() > deadline:
+                        if stop.is_set() or time.monotonic() > deadline:
                             raise OSError('Archive interrupted or exceeds bounds')
                         stream.write(chunk)
-                if not size:
-                    raise OSError('Empty media')
-                temporary.replace(destination)
-                paths.append(str(destination))
-            finally:
-                response.close()
+                if not size or stop.is_set():
+                    raise OSError('Empty or interrupted media')
+            temporary.replace(destination)
+            paths.append(str(destination))
         except (FrigateError, requests.exceptions.RequestException, OSError):
             logger.warning('Representative media unavailable')
             paths.append(None)

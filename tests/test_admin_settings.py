@@ -79,6 +79,32 @@ def disable_runtime_reload(monkeypatch):
     )
 
 
+@pytest.mark.parametrize('limit', [None, 128])
+def test_partial_settings_save_preserves_clip_policy(flask_client, tmp_path, monkeypatch, limit):
+    config = ready_config()
+    if limit is not None:
+        config['frigate']['clip_download_limit_mib'] = limit
+    config_path, _ = configure_paths(tmp_path, monkeypatch, config=config)
+    disable_runtime_reload(monkeypatch)
+    response = flask_client.post('/admin/config/save', data={'classification_threshold': '0.8'})
+    assert response.status_code == 302
+    persisted = yaml.safe_load(config_path.read_text())
+    assert persisted['frigate'] == config['frigate']
+    assert persisted['classification']['threshold'] == 0.8
+
+
+def test_invalid_clip_policy_blocks_partial_settings_save(flask_client, tmp_path, monkeypatch):
+    config = ready_config()
+    config['frigate']['clip_download_limit_mib'] = 0
+    config_path, _ = configure_paths(tmp_path, monkeypatch, config=config)
+    disable_runtime_reload(monkeypatch)
+    before = config_path.read_bytes()
+    response = flask_client.post('/admin/config/save', data={'classification_threshold': '0.8'})
+    assert response.status_code == 400
+    assert b'must be an integer from 1 to 512 MiB' in response.data
+    assert config_path.read_bytes() == before
+
+
 def test_settings_cached_only_health_and_explicit_view_reuses_request_result(
     flask_client, tmp_path, monkeypatch,
 ):

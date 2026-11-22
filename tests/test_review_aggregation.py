@@ -332,7 +332,8 @@ def test_archive_bounded_atomic_representative_only(tmp_path, monkeypatch):
     response = Mock()
     response.iter_content.return_value = [b'media']
     client = Mock()
-    client.stream_event_media.return_value = response
+    from tests.test_archive_media import media_context
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     paths = archive_media.archive_representative(client, 'actual-event-id', threading.Event())
     assert paths == (str(tmp_path / 'actual-event-id.jpg'), str(tmp_path / 'actual-event-id.mp4'))
     assert (tmp_path / 'actual-event-id.jpg').read_bytes() == b'media'
@@ -357,7 +358,8 @@ def test_archive_shutdown_does_not_leave_partial_media(tmp_path, monkeypatch):
     response = Mock()
     response.iter_content.side_effect = chunks
     client = Mock()
-    client.stream_event_media.return_value = response
+    from tests.test_archive_media import media_context
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     assert archive_media.archive_representative(client, 'e1', stop) == (None, None)
     assert not list(tmp_path.iterdir())
     response.close.assert_called_once()
