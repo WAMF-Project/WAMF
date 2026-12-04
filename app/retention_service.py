@@ -8,6 +8,13 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from app.archive_media import unreferenced_archive_paths
+from app.archive_storage import (
+    STAGING_PATTERN,
+    STAGING_PREFIX,
+    ArchiveDirectory,
+    stale_staging,
+)
 from app.config_loader import load_runtime_config
 from app.config_migration import migrate_config
 from app.config_validation import validate_config
@@ -317,8 +324,9 @@ def _restore_media_reference(conn, row_id, column, stored_value):
     conn.commit()
 
 
-def _unlink_media_file(path):
-    path.unlink()
+def _unlink_media_file(path, *, root):
+    with ArchiveDirectory(root) as directory:
+        directory.unlink(path)
 
 
 def _process_expired_item(
@@ -377,7 +385,10 @@ def _process_expired_item(
         return
 
     try:
-        _unlink_media_file(path)
+        if stored_value not in unreferenced_archive_paths(conn, [stored_value], config=config):
+            return
+        root = get_snapshots_path(config) if media_type == 'snapshots' else get_clips_path(config)
+        _unlink_media_file(path, root=root)
     except FileNotFoundError:
         return
     except Exception as exc:
@@ -571,6 +582,24 @@ def _run_orphan_scan(result, config, policy, now, database_path):
                         "WARN",
                         f"Orphan detected: {file_path}",
                     )
+                    # Old .pending names and malformed new staging names have no
+                    # ownership proof. Only the strict private convention ages out.
+                    if file_path.name.endswith('.pending'):
+                        continue
+                    if file_path.name.startswith(STAGING_PREFIX):
+                        if not STAGING_PATTERN.fullmatch(file_path.name):
+                            continue
+                        try:
+                            with ArchiveDirectory(media_dir) as directory:
+                                info = directory.entry(directory.fd, file_path.name)
+                                if info is None or not stale_staging(info, now.timestamp()):
+                                    continue
+                                if policy.enabled and policy.delete_media and policy.delete_orphaned_media:
+                                    directory.unlink(file_path, expected=info)
+                                    result.orphan_deletion_count += 1
+                        except OSError as exc:
+                            _add_error(result, 'orphan_scan', 'Could not clean owned archive staging file', exc)
+                        continue
                     if not policy.delete_orphaned_media or not file_path.is_file():
                         continue
                     if contained_media_path(file_path, media_type, config) is None:
@@ -582,7 +611,7 @@ def _run_orphan_scan(result, config, policy, now, database_path):
                         )
                         continue
                     try:
-                        _unlink_media_file(file_path)
+                        _unlink_media_file(file_path, root=media_dir)
                     except Exception as exc:
                         _add_error(
                             result,

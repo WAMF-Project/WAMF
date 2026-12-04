@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime
 
 from app import review_repository as repository
-from app.archive_media import unreferenced_archive_paths
+from app.archive_media import unreferenced_archive_paths, validated_archive_paths
 from app.db import connect_db
 from app.media_coordination import media_activity_guard
 from app.review_ingestion import metadata_connection
@@ -90,7 +90,7 @@ def finalize_review(conn, review_id, *, media=None):
             if (old[1] != representative['camera_name'] or
                     (old[0] != representative['event_id'] and any(old[2:]))):
                 raise ValueError('Existing representative media does not match settled evidence')
-            if not any(old[2:]):
+            if media is not None and representative['event_id'] in media:
                 conn.execute('UPDATE detections SET wamf_snapshot_path=?,wamf_clip_path=? WHERE id=?',
                              (*(media or {}).get(representative['event_id'], (None, None)), identity))
             conn.execute('''UPDATE detections SET display_name=?, frigate_event=?, score=?,
@@ -175,9 +175,16 @@ class ReviewAggregator:
                 for event_id, existing in paths.items():
                     if stop.is_set():
                         return
-                    if existing is None or not any(existing):
-                        paths[event_id] = self.archive(event_id) if self.archive else (None, None)
-                        acquired.append(paths[event_id])
+                    if self.archive:
+                        prepared = self.archive(event_id, existing=existing)
+                        acquired.append(prepared)
+                    else:
+                        prepared = validated_archive_paths(existing)
+                    if stop.is_set():
+                        return
+                    if existing and any(old and not new for old, new in zip(existing, prepared, strict=True)):
+                        raise OSError('Existing representative media could not be validated')
+                    paths[event_id] = prepared
                 if stop.is_set():
                     return
                 with metadata_connection(path) as conn:

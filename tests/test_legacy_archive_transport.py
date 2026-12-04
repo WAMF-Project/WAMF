@@ -34,10 +34,7 @@ def test_actual_byte_limit_failure_closes_and_never_writes_overflow(archive_path
         'e1.jpg' if kind == 'snapshot' else 'e1.mp4')
     with mocked:
         assert getattr(archive_media, f'archive_{kind}')('https://fixture.invalid', 'e1') is None
-    if kind == 'snapshot':
-        assert not destination.exists()
-    else:
-        assert destination.stat().st_size == limit
+    assert not destination.exists()
     assert body.was_closed and wire.sessions[-1].closed
     assert len(wire.sessions) == 1
 

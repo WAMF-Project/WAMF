@@ -7,13 +7,25 @@ import pytest
 from app import archive_media
 from app.config_migration import migrate_config
 from app.config_validation import validate_config
-from app.frigate_client import FrigateClient
+from app.frigate_client import FrigateClient, FrigateError
 from app.frigate_settings import clip_download_limit_bytes
 from tests import test_archive_media as archive_fixtures
 from tests import test_frigate_client_transport as transport_fixtures
 
 archive_paths = archive_fixtures.archive_paths
 wire = transport_fixtures.wire
+
+
+@pytest.fixture
+def unavailable_snapshot(monkeypatch):
+    original = FrigateClient.stream_event_media
+
+    def clip_only(self, event_id, media_name, **kwargs):
+        if media_name == 'snapshot.jpg':
+            raise FrigateError('snapshot reacquisition unavailable', status_code=404)
+        return original(self, event_id, media_name, **kwargs)
+
+    monkeypatch.setattr(FrigateClient, 'stream_event_media', clip_only)
 
 
 @pytest.mark.parametrize('section,expected', [({}, 64), ({'clip_download_limit_mib': 1}, 1),
@@ -49,7 +61,7 @@ def test_migration_is_repeatable_and_does_not_materialize_defaults(section):
 @pytest.mark.parametrize('mode', ['legacy', 'representative'])
 @pytest.mark.parametrize('extra', [0, 1])
 @pytest.mark.parametrize('headers', [{}, {'Content-Length': '1'}, {'Transfer-Encoding': 'chunked'}])
-def test_both_archive_paths_use_custom_limit(archive_paths, wire, mode, extra, headers):
+def test_both_archive_paths_use_custom_limit(archive_paths, wire, unavailable_snapshot, mode, extra, headers):
     import threading
 
     snapshots, clips, _, _ = archive_paths
@@ -63,12 +75,14 @@ def test_both_archive_paths_use_custom_limit(archive_paths, wire, mode, extra, h
             result = archive_media.archive_clip('https://fixture.invalid', 'e1', frigate_config=section)
         else:
             result = archive_media.archive_representative(
-                FrigateClient('https://fixture.invalid', frigate_config=section), 'e1', threading.Event())[1]
+                FrigateClient('https://fixture.invalid', frigate_config=section), 'e1', threading.Event(), existing=(str(snapshot), None))[1]
     # A declared length of one is inconsistent even when the actual size fits.
     success = not extra and not headers.get('Content-Length')
     assert result == (str(clips / 'e1.mp4') if success else None)
-    if mode == 'legacy' or success:
-        assert (clips / 'e1.mp4').stat().st_size <= limit
+    if success:
+        assert (clips / 'e1.mp4').stat().st_size == limit
+    else:
+        assert not (clips / 'e1.mp4').exists()
     assert snapshot.read_bytes() == b'existing snapshot'
     assert not list(clips.glob('*.pending'))
     assert len(sent) == 1 and body.was_closed and wire.sessions[-1].closed
@@ -83,7 +97,7 @@ def test_snapshot_limit_is_independent_of_clip_setting(wire):
 
 
 @pytest.mark.parametrize('mode', ['legacy', 'representative'])
-def test_custom_limit_above_old_ceiling_is_not_capped_at_64_mib(archive_paths, wire, mode):
+def test_custom_limit_above_old_ceiling_is_not_capped_at_64_mib(archive_paths, wire, unavailable_snapshot, mode):
     import threading
 
     snapshots, clips, _, _ = archive_paths
@@ -96,7 +110,7 @@ def test_custom_limit_above_old_ceiling_is_not_capped_at_64_mib(archive_paths, w
             result = archive_media.archive_clip('https://fixture.invalid', 'e1', frigate_config=section)
         else:
             result = archive_media.archive_representative(
-                FrigateClient('https://fixture.invalid', frigate_config=section), 'e1', threading.Event())[1]
+                FrigateClient('https://fixture.invalid', frigate_config=section), 'e1', threading.Event(), existing=(str(snapshots / 'e1.jpg'), None))[1]
     assert result == str(clips / 'e1.mp4')
     assert (clips / 'e1.mp4').stat().st_size == limit
     assert body.was_closed and wire.sessions[-1].closed

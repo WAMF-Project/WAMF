@@ -463,8 +463,8 @@ def _process_qualifying_detection(
     should_set_sublabel = False
     is_first_species_detection = False
 
-    # Archive helpers write directly to their final paths. Serialize from before
-    # those writes until their database references are durably committed.
+    # Serialize atomic archive publication and its database-reference commit
+    # against cooperating media writers and retention scans.
     with media_activity_guard(DBPATH):
         conn = connect_db(DBPATH, row_factory=False)
         try:
@@ -1115,8 +1115,8 @@ def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None
         )
         review_worker = (ReviewReconciler(DBPATH, cameras, frigate_client, runtime_writer,
                                          terminal_classifier=terminal, aggregator=ReviewAggregator(
-                                             archive=lambda identity: archive_representative(
-                                                 frigate_client, identity, review_worker.stop),
+                                             archive=lambda identity, *, existing=None: archive_representative(
+                                                 frigate_client, identity, review_worker.stop, existing=existing),
                                              publish=lambda row: publish_grouped_observation(client, row),
                                              cleanup=cleanup_unreferenced_archive))
                          if DBPATH is not None and cameras and frigate_client is not None else nullcontext())

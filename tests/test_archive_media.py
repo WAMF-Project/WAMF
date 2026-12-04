@@ -184,7 +184,7 @@ def test_clip_transport_failure_is_immediate(
     assert not (clips / "event-456.mp4").exists()
 
 
-def test_clip_iteration_failure_closes_and_retains_partial_file(
+def test_clip_iteration_failure_closes_without_publishing_partial_file(
     archive_paths,
     monkeypatch,
     caplog,
@@ -213,10 +213,10 @@ def test_clip_iteration_failure_closes_and_retains_partial_file(
     response.close.assert_called_once_with()
     system_event.assert_not_called()
     assert "Clip archive request error: stream interrupted" in caplog.text
-    assert (clips / "event-456.mp4").read_bytes() == b"partial data"
+    assert not (clips / "event-456.mp4").exists()
 
 
-def test_clip_write_failure_closes_and_retains_partial_file(
+def test_clip_write_failure_closes_without_publishing_partial_file(
     archive_paths,
     monkeypatch,
     caplog,
@@ -232,20 +232,25 @@ def test_clip_write_failure_closes_and_retains_partial_file(
         Mock(return_value=client),
     )
 
+    import os
+    original_fdopen = os.fdopen
+
     class FailingWriter:
+        def __init__(self, fd, *args, **kwargs):
+            self.file = original_fdopen(fd, *args, **kwargs)
+
         def __enter__(self):
-            self.file = (clips / "event-456.mp4").open("wb")
             return self
 
         def write(self, data):
             self.file.write(data)
             self.file.flush()
-            raise OSError("disk full")
+            raise OSError('disk full')
 
         def __exit__(self, *args):
             self.file.close()
 
-    monkeypatch.setattr("builtins.open", Mock(return_value=FailingWriter()))
+    monkeypatch.setattr('app.archive_storage.os.fdopen', FailingWriter)
 
     with caplog.at_level(logging.WARNING, logger=archive_media.__name__):
         result = archive_media.archive_clip("http://frigate", "event-456")
@@ -254,7 +259,7 @@ def test_clip_write_failure_closes_and_retains_partial_file(
     response.close.assert_called_once_with()
     system_event.assert_not_called()
     assert "Clip archive file error: disk full" in caplog.text
-    assert (clips / "event-456.mp4").read_bytes() == b"partial data"
+    assert not (clips / "event-456.mp4").exists()
 
 
 @contextmanager
@@ -324,4 +329,20 @@ def test_clip_midstream_http_status_does_not_retry(archive_paths, monkeypatch):
     client.stream_event_media.assert_called_once()
     sleep.assert_not_called()
     response.close.assert_called_once()
-    assert (clips / 'event-456.mp4').read_bytes() == b'partial'
+    assert not (clips / 'event-456.mp4').exists()
+
+
+@pytest.mark.parametrize('kind', ['snapshot', 'clip'])
+def test_empty_download_preserves_previous_complete_file(archive_paths, monkeypatch, kind):
+    snapshots, clips, *_ = archive_paths
+    path = (snapshots if kind == 'snapshot' else clips) / ('e1.jpg' if kind == 'snapshot' else 'e1.mp4')
+    path.write_bytes(b'previous complete media')
+    client = Mock()
+    client.get_event_snapshot.return_value = b''
+    response = Mock()
+    response.iter_content.return_value = []
+    client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
+    monkeypatch.setattr(archive_media, 'FrigateClient', Mock(return_value=client))
+    assert getattr(archive_media, 'archive_'+kind)('http://fixture', 'e1') is None
+    assert path.read_bytes() == b'previous complete media'
+    assert not list(path.parent.glob('.wamf-archive-*'))

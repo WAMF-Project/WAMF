@@ -4,8 +4,10 @@ from contextlib import ExitStack
 
 import requests
 
+from app.archive_storage import ArchiveDirectory
 from app.frigate_client import FrigateClient, FrigateError
 from app.frigate_identifiers import valid_identifier
+from app.frigate_settings import clip_download_limit_bytes
 from app.frigate_transport import cancellation
 from app.system_events import log_system_event
 from wamf_paths import ensure_storage_paths, get_clips_path, get_snapshots_path
@@ -29,9 +31,9 @@ def archive_snapshot(
 
     try:
 
-        snapshot = FrigateClient(frigate_url).get_event_snapshot(frigate_event)
-        with open(destination, "wb") as f:
-            f.write(snapshot)
+        with ArchiveDirectory(destination.parent) as directory:
+            snapshot = FrigateClient(frigate_url).get_event_snapshot(frigate_event)
+            directory.publish(destination.name, (snapshot,), limit=4 * 1024 * 1024)
 
         logger.info("Archived snapshot: %s", destination)
 
@@ -75,7 +77,7 @@ def archive_clip(
 
     try:
 
-        with ExitStack() as responses:
+        with ArchiveDirectory(destination.parent) as directory, ExitStack() as responses:
             client = FrigateClient(frigate_url, frigate_config=frigate_config)
 
             for attempt in range(10):
@@ -124,10 +126,8 @@ def archive_clip(
 
                 return None
 
-            with open(destination, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
+            directory.publish(destination.name, response.iter_content(chunk_size=8192),
+                              limit=clip_download_limit_bytes(frigate_config))
 
             logger.info("Archived clip: %s", destination)
 
@@ -153,49 +153,57 @@ def archive_clip(
         return None
 
 
-def archive_representative(client, event_id, stop):
-    """One bounded attempt per media type; only detection rows own these files.
+def validated_archive_paths(existing, *, completed=(), clip_limit=None):
+    """Check paths with completion established by this operation's atomic writer.
 
-    Atomic replacement avoids leaving a partial playable archive on interruption.
-    A missing clip is optional, as in the legacy archive path.
+    Historical DB references and basic file checks do not establish completion.
+    ``completed`` must contain only successful publication results from the
+    current operation. This does not establish JPEG/MP4 integrity.
     """
-    from pathlib import Path
+    from wamf_paths import resolve_media_path
 
+    limits = (4 * 1024 * 1024, clip_limit if clip_limit is not None else clip_download_limit_bytes())
+    checked = []
+    for stored, kind, root, limit in zip(existing or (None, None), ('snapshots', 'clips'),
+                                        (get_snapshots_path(), get_clips_path()), limits, strict=True):
+        valid = False
+        if stored and stored in completed:
+            try:
+                with ArchiveDirectory(root) as directory:
+                    valid = directory.valid(resolve_media_path(stored, kind), limit)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        checked.append(stored if valid else None)
+    return tuple(checked)
+
+
+def archive_representative(client, event_id, stop, *, existing=None):
+    """Reacquire historical media; only successful publications prove completion.
+
+    ``existing`` references belong to the review owner, which preserves them if
+    reacquisition fails. They cannot authorize reuse of possibly partial files.
+    """
     if not valid_identifier(event_id):
         return (None, None)
     ensure_storage_paths()
+    clip_limit = client._clip_download_limit_bytes
     paths = []
-    for root, suffix, media_name in (
-        (get_snapshots_path(), '.jpg', 'snapshot.jpg'),
-        (get_clips_path(), '.mp4', 'clip.mp4'),
+    for root, suffix, media_name, limit in zip(
+        (get_snapshots_path(), get_clips_path()), ('.jpg', '.mp4'),
+        ('snapshot.jpg', 'clip.mp4'), (4 * 1024 * 1024, clip_limit), strict=True,
     ):
-        destination = root / f'{event_id}{suffix}'
-        temporary = Path(str(destination) + '.pending')
         try:
             if stop.is_set():
                 paths.append(None)
                 continue
-            if destination.is_file():
-                paths.append(str(destination))
-                continue
-            with cancellation(stop), client.stream_event_media(event_id, media_name, timeout=(2, 2)) as response:
-                deadline, size = time.monotonic() + 5, 0
-                with temporary.open('wb') as stream:
-                    for chunk in response.iter_content(chunk_size=65536):
-                        size += len(chunk)
-                        if stop.is_set() or time.monotonic() > deadline:
-                            raise OSError('Archive interrupted or exceeds bounds')
-                        stream.write(chunk)
-                if not size or stop.is_set():
-                    raise OSError('Empty or interrupted media')
-            temporary.replace(destination)
-            paths.append(str(destination))
-        except (FrigateError, requests.exceptions.RequestException, OSError):
+            with (cancellation(stop), ArchiveDirectory(root) as directory,
+                  client.stream_event_media(event_id, media_name, timeout=(2, 2)) as response):
+                paths.append(directory.publish(f'{event_id}{suffix}', response.iter_content(chunk_size=65536),
+                                               limit=limit, stop=stop))
+        except (FrigateError, requests.exceptions.RequestException, OSError, ValueError, RuntimeError):
             logger.warning('Representative media unavailable')
             paths.append(None)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return tuple(paths)
+    return validated_archive_paths(paths, completed=paths, clip_limit=clip_limit)
 
 
 def cleanup_unreferenced_archive(stored):
@@ -205,7 +213,7 @@ def cleanup_unreferenced_archive(stored):
     delete_wamf_media_files(stored, stored)
 
 
-def unreferenced_archive_paths(conn, candidates):
+def unreferenced_archive_paths(conn, candidates, *, config=None):
     """Compare resolved paths too: historical references may be relative/absolute.
 
     Stream current references once; memory is bounded by this review's candidates,
@@ -217,7 +225,7 @@ def unreferenced_archive_paths(conn, candidates):
     by_path = {}
     for stored in candidates:
         for kind in ('snapshots', 'clips'):
-            path = contained_media_path(stored, kind)
+            path = contained_media_path(stored, kind, config)
             if path is not None:
                 by_path.setdefault(path.resolve(), set()).add(stored)
     protected = set()
@@ -225,7 +233,7 @@ def unreferenced_archive_paths(conn, candidates):
         for stored, kind in zip(row, ('snapshots', 'clips'), strict=True):
             if not stored:
                 continue
-            path = contained_media_path(stored, kind)
+            path = contained_media_path(stored, kind, config)
             if path is not None:
                 protected.update(by_path.get(path.resolve(), ()))
     return candidates - protected

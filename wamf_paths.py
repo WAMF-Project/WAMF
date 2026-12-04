@@ -231,8 +231,15 @@ def delete_wamf_media_files(
         (clip_path, "clips"),
     ):
         path = contained_media_path(media_path, media_type, config)
-        if path is None or not path.exists() or not path.is_file():
+        if path is None:
             continue
-        path.unlink()
-        deleted.append(str(path))
+        from app.archive_storage import ArchiveDirectory
+
+        root = get_snapshots_path(config) if media_type == 'snapshots' else get_clips_path(config)
+        try:
+            with ArchiveDirectory(root) as directory:
+                if directory.unlink(path):
+                    deleted.append(str(path))
+        except FileNotFoundError:
+            continue
     return deleted

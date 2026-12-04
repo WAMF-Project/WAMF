@@ -344,10 +344,10 @@ def test_unlink_failure_restores_reference_and_other_items_continue(
     second_id = insert_detection(config, detection_time=old, snapshot=second)
     real_unlink = retention_service._unlink_media_file
 
-    def fail_first(path):
+    def fail_first(path, **kwargs):
         if path == first:
             raise PermissionError("controlled unlink failure")
-        return real_unlink(path)
+        return real_unlink(path, **kwargs)
 
     monkeypatch.setattr(retention_service, "_unlink_media_file", fail_first)
 
@@ -379,10 +379,10 @@ def test_orphan_scan_reports_missing_and_isolates_deletion_failure(
     insert_detection(config, detection_time=datetime.now(), snapshot=missing)
     real_unlink = retention_service._unlink_media_file
 
-    def fail_one(path):
+    def fail_one(path, **kwargs):
         if path == failed:
             raise PermissionError("controlled orphan failure")
-        return real_unlink(path)
+        return real_unlink(path, **kwargs)
 
     monkeypatch.setattr(retention_service, "_unlink_media_file", fail_one)
 

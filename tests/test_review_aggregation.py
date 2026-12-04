@@ -183,12 +183,13 @@ def test_media_transfer_reference_cleanup_and_publication_once(database):
         for identity in ('a', 'b'):
             conn.execute("INSERT INTO detections(detection_time,display_name,frigate_event,wamf_snapshot_path,wamf_clip_path) VALUES('2000-01-01',?,?,?,?)",
                          ('Parus major', identity, identity + '.jpg', identity + '.mp4'))
-    publish, cleanup, archive = Mock(), Mock(), Mock()
+    publish, cleanup = Mock(), Mock()
+    archive = Mock(side_effect=lambda identity, *, existing=None: existing)
     worker(database, publish=publish, cleanup=cleanup, archive=archive)
     row = rows(database)[0]
     assert (row['wamf_snapshot_path'], row['wamf_clip_path']) == ('a.jpg', 'a.mp4')
     assert {call.args[0] for call in cleanup.call_args_list} == {'b.jpg', 'b.mp4'}
-    archive.assert_not_called()
+    archive.assert_called_once_with('a', existing=('a.jpg', 'a.mp4'))
     publish.assert_not_called()  # Transition rows already emitted legacy publications.
     worker(database, publish=publish, cleanup=cleanup, archive=archive)
     publish.assert_not_called()
@@ -316,6 +317,7 @@ def test_postcommit_notifications_one_per_species_not_support(database, monkeypa
     monkeypatch.setattr(speciesid, 'set_sublabel', sublabel)
     monkeypatch.setattr(speciesid, 'publish_new_species', first)
     client = Mock()
+    client._clip_download_limit_bytes = 64 * 1024 * 1024
     publish = lambda row: speciesid.publish_grouped_observation(client, row)
     worker(database, publish=publish)
     worker(database, publish=publish)
@@ -332,6 +334,7 @@ def test_archive_bounded_atomic_representative_only(tmp_path, monkeypatch):
     response = Mock()
     response.iter_content.return_value = [b'media']
     client = Mock()
+    client._clip_download_limit_bytes = 64 * 1024 * 1024
     from tests.test_archive_media import media_context
     client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     paths = archive_media.archive_representative(client, 'actual-event-id', threading.Event())
@@ -358,6 +361,7 @@ def test_archive_shutdown_does_not_leave_partial_media(tmp_path, monkeypatch):
     response = Mock()
     response.iter_content.side_effect = chunks
     client = Mock()
+    client._clip_download_limit_bytes = 64 * 1024 * 1024
     from tests.test_archive_media import media_context
     client.stream_event_media.side_effect = lambda *args, **kwargs: media_context(response)
     assert archive_media.archive_representative(client, 'e1', stop) == (None, None)
