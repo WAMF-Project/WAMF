@@ -1,76 +1,17 @@
-"""Production FrigateClient requests through the real Requests session machinery."""
+"""Production FrigateClient through aiohttp lifetimes with synthetic response I/O."""
 
-import io
 import json
-from types import SimpleNamespace
-from unittest.mock import patch
 
+import aiohttp
 import pytest
-import requests
-import urllib3
-from requests.adapters import HTTPAdapter
 
 from app.frigate_client import FrigateClient, FrigateError, FrigateReviewError
-
-
-class Body(io.BytesIO):
-    def __init__(self, data):
-        super().__init__(data)
-        self.reads = 0
-        self.was_closed = False
-
-    def read(self, *args):
-        self.reads += 1
-        return super().read(*args)
-
-    def close(self):
-        self.was_closed = True
-        super().close()
+from tests.frigate_http_mock import make_wire
 
 
 @pytest.fixture
 def wire(monkeypatch):
-    pool = urllib3.HTTPConnectionPool('fixture.invalid')
-    sent = []
-    original = requests.Session
-    sessions = []
-
-    class Session(original):
-        was_closed = False
-
-        def close(self):
-            self.was_closed = True
-            super().close()
-
-    class Adapter(HTTPAdapter):
-        def get_connection_with_tls_context(self, *args, **kwargs):
-            return pool
-
-        def cert_verify(self, *args, **kwargs):
-            pass
-
-        def send(self, prepared, **kwargs):
-            sent.append(prepared)
-            return super().send(prepared, **kwargs)
-
-    def factory():
-        session = Session()
-        sessions.append(session)
-        session.trust_env = False
-        session.mount('https://', Adapter())
-        return session
-
-    monkeypatch.setattr('app.frigate_transport.requests.Session', factory)
-
-    def setup(status=200, content=b'', headers=None):
-        body = Body(content)
-        response = urllib3.HTTPResponse(body=body, status=status,
-                                        headers=headers or {}, preload_content=False)
-        return patch.object(pool, '_make_request', return_value=response), body, sent
-
-    setup.sessions = sessions
-    yield setup
-    pool.close()
+    return make_wire(monkeypatch)
 
 
 def test_metadata_and_prefix_with_url_authentication(wire):
@@ -130,8 +71,8 @@ def test_media_lifetime_streaming_and_early_exit(wire):
             chunks = response.iter_content(chunk_size=8192)
             assert next(chunks) == b'x' * 8192
             assert body.tell() < 200000
-            assert not body.was_closed and not wire.sessions[-1].was_closed
-        assert body.was_closed and wire.sessions[-1].was_closed
+            assert not body.was_closed and not wire.sessions[-1].closed
+        assert body.was_closed and wire.sessions[-1].closed
         with pytest.raises(FrigateError, match='closed'):
             next(chunks)
     assert len(sent) == 1
@@ -153,7 +94,7 @@ def test_media_snapshot_limit_before_yield(wire, extra):
             with FrigateClient('https://fixture.invalid').stream_event_media('e1', 'snapshot.jpg') as response:
                 size = sum(len(chunk) for chunk in response.iter_content(8192))
     assert size == limit
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
 
 
 @pytest.mark.parametrize('status', [302, 404])
@@ -165,7 +106,7 @@ def test_media_http_status_entry_rejection_closes(wire, status):
         pytest.fail('HTTP failure must reject context entry')
     assert caught.value.status_code == status
     assert body.reads == 0 and body.was_closed
-    assert len(sent) == 1 and wire.sessions[-1].was_closed
+    assert len(sent) == 1 and wire.sessions[-1].closed
 
 
 def test_media_oversize_content_length_at_entry(wire):
@@ -174,7 +115,7 @@ def test_media_oversize_content_length_at_entry(wire):
           FrigateClient('https://fixture.invalid').stream_event_media('e1', 'clip.mp4')):
         pytest.fail('oversized length must reject context entry')
     assert caught.value.status_code == 413
-    assert body.reads == 0 and body.was_closed and wire.sessions[-1].was_closed
+    assert body.reads == 0 and body.was_closed and wire.sessions[-1].closed
 
 
 def test_media_midstream_connection_failure_is_safe_and_closes(wire):
@@ -194,18 +135,19 @@ def test_media_midstream_connection_failure_is_safe_and_closes(wire):
         next(chunks)
     assert caught.value.status_code is None
     assert 'PRIVATE' not in str(caught.value)
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
 
 
 def test_media_connection_failure_at_entry_closes_session(wire):
     mocked, body, sent = wire()
     with (mocked as send, pytest.raises(FrigateError) as caught):
-        send.side_effect = requests.ConnectionError('PRIVATE connection error')
+        send.side_effect = aiohttp.ClientConnectionError('PRIVATE connection error')
         with FrigateClient('https://fixture.invalid').stream_event_media('e1', 'clip.mp4'):
             pytest.fail('connection failure must reject context entry')
     assert caught.value.status_code is None and 'PRIVATE' not in str(caught.value)
-    assert len(sent) == 1 and wire.sessions[-1].was_closed
-    body.close()  # The synthetic response was never returned to Requests.
+    send.assert_called_once()
+    assert len(sent) == 0 and wire.sessions[-1].closed
+    body.close()  # The synthetic response was never returned to aiohttp.
 
 
 def test_media_writer_failure_closes_response_and_session(wire):
@@ -214,7 +156,7 @@ def test_media_writer_failure_closes_response_and_session(wire):
           FrigateClient('https://fixture.invalid').stream_event_media('e1', 'clip.mp4') as response):
         assert next(response.iter_content(5)) == b'media'
         raise OSError('synthetic disk failure')
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
 
 
 @pytest.mark.parametrize('operation,limit', [('review', 1024 * 1024), ('version', 1024)])
@@ -242,7 +184,7 @@ def test_local_review_and_version_failures_have_no_http_status(wire, operation, 
         assert isinstance(caught.value, FrigateReviewError)
         assert caught.value.code == ('connection_error' if failure == 'read' else 'unexpected_response')
     assert len(sent) == 1  # Local errors must never trigger the older-review fallback.
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
 
 
 @pytest.mark.parametrize('operation', ['review', 'version'])
@@ -255,50 +197,36 @@ def test_http_review_and_version_failures_keep_status(wire, operation, status):
     assert caught.value.status_code == status
     if operation == 'review':
         assert caught.value.code == 'http_error'
-    assert body.reads == 0 and body.was_closed and wire.sessions[-1].was_closed
+    assert body.reads == 0 and body.was_closed and wire.sessions[-1].closed
 
 
-@pytest.mark.parametrize('expires', [False, True])
-def test_terminal_snapshot_timing_checked_during_consumption(wire, monkeypatch, expires):
-    mocked, body, _ = wire(content=b'x' * 20000)
-    now = [0]
-    monkeypatch.setattr('app.frigate_client.time', SimpleNamespace(monotonic=lambda: now[0]))
-    original_read = body.read
-
-    def read(*args):
-        data = original_read(*args)
-        now[0] += 3 if expires else 1
-        return data
-
-    body.read = read
-    client = FrigateClient('https://fixture.invalid')
-    with mocked:
-        if expires:
-            with pytest.raises(FrigateError) as caught:
-                client.get_event_snapshot('e1', max_bytes=4 * 1024 * 1024)
-            assert caught.value.status_code == 413  # Preserve the historical elapsed-limit contract.
-            assert body.reads == 2  # Abort after the second 8192-byte chunk, before reading the rest.
-        else:
-            assert client.get_event_snapshot('e1', max_bytes=4 * 1024 * 1024) == b'x' * 20000
-    assert body.was_closed and wire.sessions[-1].was_closed
-
-
-def test_terminal_snapshot_byte_limit_precedes_timing_check(wire, monkeypatch):
+def test_terminal_snapshot_byte_limit_maps_to_413(wire):
     mocked, body, _ = wire(content=b'overflow')
-    monkeypatch.setattr('app.frigate_client.time', SimpleNamespace(monotonic=lambda: 0))
     with mocked, pytest.raises(FrigateError) as caught:
         FrigateClient('https://fixture.invalid').get_event_snapshot('e1', max_bytes=2)
     assert caught.value.status_code == 413
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
 
 
-def test_uncropped_snapshot_does_not_use_terminal_clock(wire, monkeypatch):
-    mocked, body, _ = wire(content=b'snapshot')
+@pytest.mark.parametrize('code', ['timeout', 'cancelled'])
+@pytest.mark.parametrize('operation', ['review', 'snapshot', 'stream', 'post'])
+def test_interruption_classification_and_no_fallback_or_post_retry(code, operation):
+    from app.frigate_transport import FrigateTransportError
+    from tests.frigate_http_mock import mock_request
 
-    def unexpected_clock():
-        pytest.fail('ordinary uncropped snapshots must keep their previous timing behaviour')
-
-    monkeypatch.setattr('app.frigate_client.time', SimpleNamespace(monotonic=unexpected_clock))
-    with mocked:
-        assert FrigateClient('https://fixture.invalid').get_event_snapshot('e1') == b'snapshot'
-    assert body.was_closed and wire.sessions[-1].was_closed
+    with (mock_request(side_effect=FrigateTransportError(code)) as call,
+          pytest.raises(FrigateError) as caught):
+        client = FrigateClient('http://PRIVATE:PRIVATE@fixture.invalid')
+        if operation == 'review':
+            client.get_review('r1')
+        elif operation == 'snapshot':
+            client.get_event_snapshot('e1', max_bytes=4 * 1024 * 1024)
+        elif operation == 'post':
+            client.set_event_sub_label('e1', 'Robin')
+        else:
+            with client.stream_event_media('e1', 'clip.mp4'):
+                pytest.fail('interrupted context cannot be entered')
+    assert caught.value.code == code
+    assert caught.value.status_code is None
+    assert 'PRIVATE' not in str(caught.value)
+    call.assert_called_once()

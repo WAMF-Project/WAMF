@@ -28,7 +28,7 @@ def test_invalid_identifiers_rejected_at_every_http_boundary(value):
                   lambda: client.get_tracked_event(value),
                   lambda: client.get_review(value),
                   lambda: client.get_review_for_event(value, camera='c', start_time=1)]
-    with patch('app.frigate_transport.requests.Session.request') as get, patch('app.frigate_client.requests.post') as post:
+    with patch('app.frigate_transport.aiohttp.ClientSession.request') as get, patch('app.frigate_client.requests.post') as post:
         for operation in operations:
             with pytest.raises((FrigateError, FrigateReviewError)):
                 operation()

@@ -1,4 +1,4 @@
-"""Legacy archive integration with synthetic Requests/urllib3 responses."""
+"""Legacy archive integration with synthetic aiohttp response I/O."""
 
 import pytest
 
@@ -21,7 +21,7 @@ def test_success_replaces_existing_media_and_closes(archive_paths, wire, kind):
         result = getattr(archive_media, f'archive_{kind}')('https://fixture.invalid/prefix', 'e1')
     assert result == str(destination)
     assert destination.read_bytes() == b'new media'
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
     assert sent[0].url.endswith(f'/prefix/api/events/e1/{kind}.{"jpg" if kind == "snapshot" else "mp4"}')
 
 
@@ -38,7 +38,7 @@ def test_actual_byte_limit_failure_closes_and_never_writes_overflow(archive_path
         assert not destination.exists()
     else:
         assert destination.stat().st_size == limit
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
     assert len(wire.sessions) == 1
 
 

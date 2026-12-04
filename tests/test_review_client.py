@@ -3,8 +3,8 @@
 import json
 from unittest.mock import Mock
 
+import aiohttp
 import pytest
-import requests
 
 from app.frigate_client import FrigateClient, FrigateReviewError
 from tests.frigate_http_mock import assert_legacy_call, mock_request
@@ -74,7 +74,7 @@ def test_malformed_interval_membership_is_a_safe_retryable_response_error():
     assert caught.value.code == 'unexpected_response'
 
 
-@pytest.mark.parametrize('failure', [requests.Timeout('PRIVATE'), requests.ConnectionError('PRIVATE')])
+@pytest.mark.parametrize('failure', [TimeoutError('PRIVATE'), aiohttp.ClientConnectionError('PRIVATE')])
 def test_safe_transport_failures(failure):
     with (mock_request( side_effect=failure),
           pytest.raises(FrigateReviewError) as caught):

@@ -1,70 +1,14 @@
-"""Offline tests through Requests Session and HTTPAdapter with synthetic I/O."""
-
-import io
-from unittest.mock import patch
+"""Offline bounded-response tests through real aiohttp session lifetimes."""
 
 import pytest
-import requests
-import urllib3
-from requests.adapters import HTTPAdapter
 
 from app.frigate_transport import FrigateTransportError, request
-
-
-class Body(io.BytesIO):
-    def __init__(self, data, *, fail=False):
-        super().__init__(data)
-        self.reads = 0
-        self.was_closed = False
-        self.fail = fail
-
-    def read(self, *args):
-        self.reads += 1
-        if self.fail:
-            raise OSError('PRIVATE remote error')
-        return super().read(*args)
-
-    def close(self):
-        self.was_closed = True
-        super().close()
+from tests.frigate_http_mock import make_wire
 
 
 @pytest.fixture
 def offline(monkeypatch):
-    pool = urllib3.HTTPConnectionPool('fixture.invalid')
-    body = Body(b'')
-    sent = []
-    real_session = requests.Session
-
-    class Adapter(HTTPAdapter):
-        def get_connection_with_tls_context(self, *args, **kwargs):
-            return pool
-
-        def cert_verify(self, *args, **kwargs):
-            pass  # Synthetic connection; TLS is never invoked.
-
-        def send(self, prepared, **kwargs):
-            sent.append(prepared)
-            return super().send(prepared, **kwargs)
-
-    def session_factory():
-        session = real_session()
-        session.trust_env = False
-        session.mount('http://', Adapter())
-        session.mount('https://', Adapter())
-        return session
-
-    monkeypatch.setattr('app.frigate_transport.requests.Session', session_factory)
-
-    def run(status=200, content=b'', headers=None, fail=False):
-        nonlocal body
-        body = Body(content, fail=fail)
-        response = urllib3.HTTPResponse(body=body, status=status, headers=headers or {},
-                                        preload_content=False)
-        return patch.object(pool, '_make_request', return_value=response), body, sent
-
-    yield run
-    pool.close()
+    return make_wire(monkeypatch)
 
 
 @pytest.mark.parametrize('method', ['GET', 'POST'])
@@ -135,3 +79,18 @@ def test_post_status_only_does_not_read_body(offline):
     with mocked, request('POST', 'http://fixture.invalid/', max_bytes=100, timeout=2) as response:
         assert response.status_code == 200
     assert body.reads == 0 and body.was_closed
+
+
+def test_running_caller_loop_rejected_without_unawaited_coroutines():
+    import asyncio
+
+    from app.frigate_transport import read_request
+
+    async def caller():
+        with pytest.raises(RuntimeError, match='running event loop'):
+            read_request('GET', 'http://unused.invalid', max_bytes=1, timeout=1)
+        with (pytest.raises(RuntimeError, match='running event loop'),
+              request('GET', 'http://unused.invalid', max_bytes=1, timeout=1)):
+            pytest.fail('cannot enter a nested loop')
+
+    asyncio.run(caller())

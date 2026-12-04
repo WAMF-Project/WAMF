@@ -71,7 +71,7 @@ def test_both_archive_paths_use_custom_limit(archive_paths, wire, mode, extra, h
         assert (clips / 'e1.mp4').stat().st_size <= limit
     assert snapshot.read_bytes() == b'existing snapshot'
     assert not list(clips.glob('*.pending'))
-    assert len(sent) == 1 and body.was_closed and wire.sessions[-1].was_closed
+    assert len(sent) == 1 and body.was_closed and wire.sessions[-1].closed
 
 
 def test_snapshot_limit_is_independent_of_clip_setting(wire):
@@ -99,7 +99,7 @@ def test_custom_limit_above_old_ceiling_is_not_capped_at_64_mib(archive_paths, w
                 FrigateClient('https://fixture.invalid', frigate_config=section), 'e1', threading.Event())[1]
     assert result == str(clips / 'e1.mp4')
     assert (clips / 'e1.mp4').stat().st_size == limit
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
 
 
 def test_supervised_worker_client_receives_clip_policy(wire, monkeypatch, tmp_path):
@@ -118,4 +118,4 @@ def test_supervised_worker_client_receives_clip_policy(wire, monkeypatch, tmp_pa
           speciesid.frigate_client.stream_event_media('e1', 'clip.mp4')):
         pytest.fail('worker must use the configured ceiling')
     assert caught.value.status_code == 413
-    assert body.reads == 0 and body.was_closed and wire.sessions[-1].was_closed
+    assert body.reads == 0 and body.was_closed and wire.sessions[-1].closed

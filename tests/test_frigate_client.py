@@ -1,6 +1,8 @@
 import json
-from unittest.mock import Mock, patch
+import ssl
+from unittest.mock import Mock
 
+import aiohttp
 import pytest
 import requests
 
@@ -64,8 +66,8 @@ def test_stats_malformed_or_oversized_response(body):
     reply.close.assert_called_once_with()
 
 
-@pytest.mark.parametrize('error,code', [(requests.Timeout, 'timeout'),
-    (requests.ConnectionError, 'connection_error'), (requests.exceptions.SSLError, 'tls_error')])
+@pytest.mark.parametrize('error,code', [(TimeoutError, 'timeout'),
+    (aiohttp.ClientConnectionError, 'connection_error'), (ssl.SSLError, 'tls_error')])
 @pytest.mark.parametrize('during_read', [False, True])
 def test_stats_transport_error_is_safe(error, code, during_read, caplog):
     reply = response()
@@ -167,10 +169,7 @@ def test_snapshot_quality_can_be_sent_without_crop():
 
 
 def test_version_returns_response_text():
-    with patch(
-        "app.frigate_transport.requests.Session.request",
-        return_value=response(content=b"0.14.1"),
-    ):
+    with mock_request(return_value=response(content=b"0.14.1")):
         assert FrigateClient("http://frigate").get_version() == "0.14.1"
 
 
@@ -257,7 +256,7 @@ def test_rejected_streaming_response_is_closed_before_error_is_raised():
 
 
 def test_request_failure_is_translated_and_chained():
-    connection_error = requests.ConnectionError("connection refused")
+    connection_error = aiohttp.ClientConnectionError("connection refused")
     with mock_request(side_effect=connection_error), pytest.raises(FrigateError) as raised:
         FrigateClient("http://frigate").get_version()
 
@@ -312,12 +311,12 @@ def test_probe_stops_reading_large_response():
     reply.iter_content.return_value = chunks()
     with mock_request( return_value=reply):
         assert FrigateClient("http://frigate").check_api_connection() == "unexpected_response"
-    reply.iter_content.assert_called_once_with(chunk_size=256)
+    reply.iter_content.assert_called_once_with(chunk_size=65536)
     reply.close.assert_called_once_with()
 
 
-@pytest.mark.parametrize("error,code", [(requests.ConnectionError, "connection_error"),
-    (requests.exceptions.SSLError, "tls_error"), (requests.Timeout, "timeout")])
+@pytest.mark.parametrize("error,code", [(aiohttp.ClientConnectionError, "connection_error"),
+    (ssl.SSLError, "tls_error"), (TimeoutError, "timeout")])
 @pytest.mark.parametrize("during_read", [False, True])
 def test_probe_request_errors_are_safe_and_cleanup(error, code, during_read, caplog):
     reply = response()
@@ -403,8 +402,8 @@ def test_discovery_http_failure_closes_response(status, code):
     reply.close.assert_called_once_with()
 
 
-@pytest.mark.parametrize("error,code", [(requests.Timeout, "timeout"),
-    (requests.ConnectionError, "connection_error"), (requests.exceptions.SSLError, "tls_error")])
+@pytest.mark.parametrize("error,code", [(TimeoutError, "timeout"),
+    (aiohttp.ClientConnectionError, "connection_error"), (ssl.SSLError, "tls_error")])
 @pytest.mark.parametrize("during_read", [False, True])
 def test_discovery_transport_failures(error, code, during_read, caplog):
     from app.frigate_client import FrigateDiscoveryError

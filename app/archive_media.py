@@ -6,6 +6,7 @@ import requests
 
 from app.frigate_client import FrigateClient, FrigateError
 from app.frigate_identifiers import valid_identifier
+from app.frigate_transport import cancellation
 from app.system_events import log_system_event
 from wamf_paths import ensure_storage_paths, get_clips_path, get_snapshots_path
 
@@ -177,7 +178,7 @@ def archive_representative(client, event_id, stop):
             if destination.is_file():
                 paths.append(str(destination))
                 continue
-            with client.stream_event_media(event_id, media_name, timeout=(2, 2)) as response:
+            with cancellation(stop), client.stream_event_media(event_id, media_name, timeout=(2, 2)) as response:
                 deadline, size = time.monotonic() + 5, 0
                 with temporary.open('wb') as stream:
                     for chunk in response.iter_content(chunk_size=65536):

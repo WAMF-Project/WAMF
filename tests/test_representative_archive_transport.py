@@ -1,4 +1,4 @@
-"""Representative archive contracts through the real client and offline HTTP adapter."""
+"""Representative archive contracts through the real client and offline aiohttp I/O."""
 
 import threading
 from pathlib import Path
@@ -37,7 +37,7 @@ def test_success_and_existing_file_preservation(target, wire, headers):
     assert paths[index].read_bytes() == b'media'
     assert paths[1 - index].read_bytes() == b'existing'
     assert not Path(str(paths[index]) + '.pending').exists()
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
     assert len(sent) == 1
     assert sent[0].url.endswith('/prefix/api/events/e1/' + ('snapshot.jpg' if index == 0 else 'clip.mp4'))
 
@@ -54,14 +54,14 @@ def test_actual_media_ceiling_and_pending_cleanup(target, wire, extra):
     if not extra:
         assert paths[index].stat().st_size == limit
     assert not Path(str(paths[index]) + '.pending').exists()
-    assert body.was_closed and wire.sessions[-1].was_closed
+    assert body.was_closed and wire.sessions[-1].closed
     assert len(sent) == 1
 
 
 @pytest.mark.parametrize('failure', ['404', 'redirect', 'length', 'wrong_length', 'empty',
                                     'connection', 'iteration', 'write', 'stop', 'eof_stop'])
 def test_failures_preserve_existing_other_media_and_close(target, wire, monkeypatch, failure):
-    import requests
+    import aiohttp
 
     paths, index, limit = target
     headers = {}
@@ -109,13 +109,15 @@ def test_failures_preserve_existing_other_media_and_close(target, wire, monkeypa
         body.read = read_and_stop
     with mocked as send:
         if failure == 'connection':
-            send.side_effect = requests.ConnectionError('synthetic connection error')
+            send.side_effect = aiohttp.ClientConnectionError('synthetic connection error')
         result = acquire(stop)
+        send.assert_called_once()
     assert result[index] is None
     assert paths[1 - index].read_bytes() == b'existing'
     assert not paths[index].exists()
     assert not Path(str(paths[index]) + '.pending').exists()
-    assert len(sent) == 1 and wire.sessions[-1].was_closed
+    assert len(sent) == (0 if failure == 'connection' else 1)
+    assert wire.sessions[-1].closed
     if failure == 'connection':
         body.close()  # Synthetic response was never acquired.
     else:

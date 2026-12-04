@@ -10,6 +10,7 @@ from app import review_repository as repository
 from app.database_lifecycle import database_consumer
 from app.db import connect_db
 from app.frigate_client import FrigateReviewError
+from app.frigate_transport import cancellation
 from app.review_ingestion import (
     ReviewInputError,
     apply_review,
@@ -67,7 +68,7 @@ class ReviewReconciler:
             while not self.stop.is_set():
                 try:
                     # Hold #49 exclusion across API calls as well as DB work.
-                    with database_consumer(self.path):
+                    with cancellation(self.stop), database_consumer(self.path):
                         self.wakeup.clear()
                         self.scan()
                 except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError,
