@@ -123,8 +123,6 @@ import wamf_paths
 # The standalone supervisor must keep backup/restore and model writes temporary.
 wamf_paths.REPO_ROOT = Path(os.environ['WHOSATMYFEEDER_CONFIG']).parent
 
-for name in ('PIL', 'PIL.Image', 'PIL.ImageOps'):
-    sys.modules[name] = MagicMock()
 
 def worker(role):
     assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN

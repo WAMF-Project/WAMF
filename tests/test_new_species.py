@@ -14,6 +14,9 @@ from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 
 import speciesid
+from tests import test_classifier as classifier_fixtures
+
+synthetic_snapshot = classifier_fixtures.synthetic_snapshot
 
 
 @pytest.fixture(autouse=True)
@@ -316,7 +319,7 @@ def test_health_monitor_starts_in_flask_process():
         (0.92, 0.7, True),  # above threshold — should write to DB
     ],
 )
-def test_threshold_gating(fresh_db, score, threshold, expect_write):
+def test_threshold_gating(fresh_db, score, threshold, expect_write, synthetic_snapshot):
     """score must be strictly > threshold for a detection to be written to the DB."""
     speciesid.config = {
         "frigate": {
@@ -342,10 +345,7 @@ def test_threshold_gating(fresh_db, score, threshold, expect_write):
     )
 
     mock_frigate = MagicMock()
-    mock_frigate.get_event_snapshot.return_value = b"fakejpegdata"
-
-    mock_image = MagicMock()
-    mock_image.size = (100, 100)
+    mock_frigate.get_event_snapshot.return_value = synthetic_snapshot
 
     fake_category = MagicMock()
     fake_category.index = 42  # not 964 (background)
@@ -357,9 +357,9 @@ def test_threshold_gating(fresh_db, score, threshold, expect_write):
 
     with patch.object(speciesid, "DBPATH", fresh_db), patch.object(
         speciesid, "frigate_client", mock_frigate
-    ), patch("speciesid.Image") as mock_Image, patch(
-        "speciesid.classify", return_value=[fake_category]
     ), patch(
+        "speciesid.classify", return_value=[fake_category]
+    ) as mock_classify, patch(
         "speciesid.get_common_name", return_value="American Robin"
     ), patch(
         "speciesid.archive_snapshot", return_value=None
@@ -368,14 +368,15 @@ def test_threshold_gating(fresh_db, score, threshold, expect_write):
     ), patch(
         "speciesid.set_sublabel"
     ) as mock_set_sublabel:
-        mock_Image.open.return_value = mock_image
         speciesid.on_message(client, None, message)
 
     mock_frigate.get_event_snapshot.assert_called_once_with(
         "evt-threshold-test", crop=True, quality=95
     )
-    snapshot_file = mock_Image.open.call_args.args[0]
-    assert snapshot_file.getvalue() == b"fakejpegdata"
+    mock_classify.assert_called_once()
+    classified_image = mock_classify.call_args.args[0]
+    assert classified_image.shape == (224, 224, 3)
+    assert str(classified_image.dtype) == 'uint8' and classified_image.flags.c_contiguous
 
     conn = sqlite3.connect(fresh_db)
     cursor = conn.cursor()

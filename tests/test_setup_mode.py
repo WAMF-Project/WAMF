@@ -98,8 +98,6 @@ import runpy
 import sys
 from unittest.mock import MagicMock, patch
 
-for name in ('PIL', 'PIL.Image', 'PIL.ImageOps'):
-    sys.modules[name] = MagicMock()
 from flask import Flask
 passwords = []
 original_print = builtins.print

@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
+import warnings
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -21,7 +22,7 @@ from io import BytesIO
 import numpy as np
 import paho.mqtt.client as mqtt
 from ai_edge_litert.interpreter import Interpreter
-from PIL import Image
+from PIL import Image, WebPImagePlugin
 
 from app.archive_media import (
     archive_clip,
@@ -87,7 +88,17 @@ logger = logging.getLogger(__name__)
 DBPATH = None
 CLASSIFIER_MAX_RESULTS = 5
 CLASSIFIER_SCORE_THRESHOLD = 0.05
-CLASSIFIER_LOCK = threading.Lock()
+CLASSIFIER_LOCK = threading.RLock()
+MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_SNAPSHOT_PIXELS = 16_777_216
+MAX_SNAPSHOT_DIMENSION = 8192
+
+# Fixed process policy, installed during module initialization before worker
+# threads start. Never swap Pillow limits or warning filters around a request.
+# Pillow's hard threshold is twice this value; WebP needs the stricter header
+# preflight below because it allocates a canvas before emitting its warning.
+Image.MAX_IMAGE_PIXELS = MAX_SNAPSHOT_PIXELS
+warnings.filterwarnings('error', category=Image.DecompressionBombWarning)
 SCHEDULER_RESTART_INITIAL_SECONDS = 5.0
 SCHEDULER_RESTART_MAX_SECONDS = 60.0
 SCHEDULER_RESTART_STABLE_SECONDS = 300.0
@@ -244,11 +255,42 @@ def _classify_locked(image):
 
 def classify_snapshot(snapshot):
     """Shared crop preprocessing; inference still uses the worker's model."""
-    image = Image.open(BytesIO(snapshot)).convert('RGB')
-    image = image.resize((224, 224))
-    np_arr = np.ascontiguousarray(np.array(image, dtype=np.uint8))
-    logger.debug('Image shape: %s dtype: %s', np_arr.shape, np_arr.dtype)
-    return classify(np_arr)
+    # Reentrancy preserves classify() as the synchronized inference entry point.
+    # Terminal cancellation is checked by its owner before committing results.
+    with CLASSIFIER_LOCK:
+        np_arr = _snapshot_array(snapshot)
+        logger.debug('Image shape: %s dtype: %s', np_arr.shape, np_arr.dtype)
+        return classify(np_arr)
+
+
+def _snapshot_dimensions(size):
+    width, height = size
+    if (not 0 < width <= MAX_SNAPSHOT_DIMENSION
+            or not 0 < height <= MAX_SNAPSHOT_DIMENSION
+            or width * height > MAX_SNAPSHOT_PIXELS):
+        raise OSError('Invalid snapshot')
+
+
+def _snapshot_array(snapshot):
+    if not snapshot or len(snapshot) > MAX_SNAPSHOT_BYTES:
+        raise OSError('Invalid snapshot')
+    try:
+        header = snapshot[:30]
+        if WebPImagePlugin._accept(header):
+            # Reuse the pinned Pillow plugin's own VP8/VP8L/VP8X size reader.
+            # Its normal hard-error-only preflight allows twice our pixel limit
+            # and does not enforce our per-axis bounds before allocating.
+            size = WebPImagePlugin._get_size(header)
+            if size is None:
+                raise OSError('Invalid snapshot')
+            _snapshot_dimensions(size)
+        with BytesIO(snapshot) as source, closing(Image.open(source)) as image:
+            _snapshot_dimensions(image.size)
+            with closing(image.convert('RGB')) as rgb, closing(rgb.resize((224, 224))) as resized:
+                return np.ascontiguousarray(np.array(resized, dtype=np.uint8))
+    except (OSError, ValueError, SyntaxError, EOFError, OverflowError, MemoryError,
+            Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise OSError('Invalid snapshot') from None
 
 
 def initialize_classifier(model_path, *, artifact=None, allowed_root=None):

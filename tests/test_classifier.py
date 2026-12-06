@@ -327,7 +327,7 @@ def _qualifying_category(score=0.92):
     )
 
 
-def test_live_archive_guard_starts_after_classification_and_ends_at_commit(tmp_path):
+def test_live_archive_guard_starts_after_classification_and_ends_at_commit(tmp_path, synthetic_snapshot):
     fresh_db = tmp_path / "speciesid.db"
     speciesid.ensure_schema(fresh_db)
     events = []
@@ -338,7 +338,7 @@ def test_live_archive_guard_starts_after_classification_and_ends_at_commit(tmp_p
 
     def get_snapshot(*args, **kwargs):
         events.append("classification_snapshot")
-        return b"fakejpegdata"
+        return synthetic_snapshot
 
     def classify(image):
         events.append("classify")
@@ -409,7 +409,7 @@ def test_live_archive_guard_starts_after_classification_and_ends_at_commit(tmp_p
         speciesid, "DBPATH", fresh_db
     ), patch.object(
         speciesid, "frigate_client", frigate
-    ), patch("speciesid.Image"), patch.object(
+    ), patch.object(
         speciesid, "classify", side_effect=classify
     ), patch.object(
         speciesid, "get_common_name", side_effect=get_common_name

@@ -11,9 +11,11 @@ dependency modules remain available to the rest of the test suite.
 """
 import json
 import sqlite3
+from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 
 import speciesid
 from app import queries
@@ -150,10 +152,9 @@ def _run_on_message(fresh_db, wamf_score, sub_label=None, event_id='evt-fallback
     })
 
     mock_frigate = MagicMock()
-    mock_frigate.get_event_snapshot.return_value = b'fakejpegdata'
-
-    mock_image = MagicMock()
-    mock_image.size = (100, 100)
+    with BytesIO() as output, Image.new('RGB', (32, 24)) as image:
+        image.save(output, format='JPEG')
+        mock_frigate.get_event_snapshot.return_value = output.getvalue()
 
     fake_category = MagicMock()
     fake_category.index = 42           # not 964 (background)
@@ -166,7 +167,6 @@ def _run_on_message(fresh_db, wamf_score, sub_label=None, event_id='evt-fallback
     with patch.object(speciesid, 'config', config), \
          patch.object(speciesid, 'DBPATH', fresh_db), \
          patch.object(speciesid, 'frigate_client', mock_frigate), \
-         patch('speciesid.Image') as mock_Image, \
          patch('speciesid.classify', return_value=[fake_category]), \
          patch('speciesid.get_common_name', return_value='American Robin'), \
          patch('speciesid.get_scientific_name', return_value=scientific_name_return), \
@@ -174,7 +174,6 @@ def _run_on_message(fresh_db, wamf_score, sub_label=None, event_id='evt-fallback
          patch('speciesid.archive_clip', return_value=None), \
          patch('speciesid.set_sublabel'), \
          patch('speciesid.publish_new_species') as mock_publish:
-        mock_Image.open.return_value = mock_image
         for _ in range(deliveries):
             speciesid.on_message(client, None, msg)
 
