@@ -290,6 +290,29 @@ def test_bridge_notification_not_run_when_commit_fails():
     mock_bridge.assert_not_called()
 
 
+def test_observation_commits_and_continues_after_bridge_timeout(monkeypatch):
+    from app.frigate_transport import FrigateTransportError
+
+    monkeypatch.setattr(speciesid, 'config', {'bridge': {
+        'enabled': True, 'events_url': 'http://synthetic.invalid/events'}})
+    with sqlite3.connect(':memory:') as conn:
+        conn.execute('CREATE TABLE observations (name TEXT)')
+        completed = []
+
+        def send(*args, **kwargs):
+            assert not conn.in_transaction
+            completed.append(conn.execute('SELECT COUNT(*) FROM observations').fetchone()[0])
+            if len(completed) == 1:
+                raise FrigateTransportError('timeout')
+            return 204
+
+        with patch('integrations.bridge.read_request', side_effect=send):
+            for name in ('first', 'second'):
+                conn.execute('INSERT INTO observations VALUES (?)', (name,))
+                speciesid.commit_detection(conn, {'common_name': name})
+        assert completed == [1, 2]
+
+
 def test_health_monitor_starts_in_flask_process():
     speciesid.config = {"webui": {"host": "127.0.0.1", "port": 7766}}
 

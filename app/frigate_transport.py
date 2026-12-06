@@ -169,11 +169,13 @@ async def _single_attempt(request, handler):
 
 @asynccontextmanager
 async def _response(method, url, *, max_bytes, timeout, params=None, data=None, headers=None,
-                    total_timeout=None):
+                    total_timeout=None, accepted_statuses=(200,), allow_encoded_status=False):
     if method not in ('GET', 'POST'):
         raise ValueError('unsupported method')
     if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
         raise ValueError('max_bytes must be a nonnegative integer or None for status-only requests')
+    if allow_encoded_status and max_bytes is not None:
+        raise ValueError('encoded responses are only allowed for status-only requests')
     request_headers = dict(headers or {})
     if any(key.lower() == 'accept-encoding' for key in request_headers):
         raise ValueError('Accept-Encoding is controlled by the transport')
@@ -194,10 +196,10 @@ async def _response(method, url, *, max_bytes, timeout, params=None, data=None, 
                 method, url, params=params, data=data, headers=request_headers,
                 proxy=proxy, allow_redirects=False, timeout=client_timeout), deadline, event)
             try:
-                if response.status != 200:
+                if response.status not in accepted_statuses:
                     raise FrigateTransportError('http_error', status_code=response.status)
                 encoding = ','.join(response.headers.getall('Content-Encoding', []))
-                if encoding.strip().lower() not in ('', 'identity'):
+                if not allow_encoded_status and encoding.strip().lower() not in ('', 'identity'):
                     raise FrigateTransportError('content_encoding')
                 if max_bytes is not None:
                     bounded = _AsyncResponse(response, max_bytes, deadline, event)

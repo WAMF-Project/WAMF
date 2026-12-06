@@ -115,6 +115,7 @@ VALIDATION_FIELD_NAMES = {
     "frigate.camera": "frigate_cameras",
     "classification.model": "classification_model",
     "classification.threshold": "classification_threshold",
+    "bridge.timeout_seconds": "bridge_timeout_seconds",
     "mqtt.host": "mqtt_host",
     "mqtt.port": "mqtt_port",
     "mqtt.topic_prefix": "mqtt_topic_prefix",

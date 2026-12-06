@@ -59,6 +59,28 @@ connection disconnect, retaining Requests' single-attempt transport policy.
 No ambiguous POST is automatically retried. Endpoint fallbacks still require
 specific HTTP statuses; local transport failures do not trigger them.
 
+## Bridge status-only notifications
+
+The existing Bridge integration also uses this transport for a synchronous,
+best-effort JSON POST. Its `bridge.timeout_seconds` is an overall network
+deadline, including DNS, connection/TLS and response headers. Omission retains
+one second; explicit values must be finite numeric values greater than zero and
+at most ten seconds. Null, booleans, numeric strings and non-finite values are
+invalid even when Bridge is disabled. Canonical runtime loading and structured
+validation apply the same policy; persisted configuration remains readable for
+correction. Valid v1/v2 configurations keep their existing migration path and
+no schema version or persisted values are changed automatically. Previously
+accepted invalid values must be corrected before runtime loading/startup.
+
+Bridge explicitly selects HTTP 200–299 and `max_bytes=None`, then closes the
+response without reading or decompressing its body. It also explicitly permits
+encoded headers in that status-only mode; that option cannot be used with body
+reads. Transport defaults remain exact HTTP 200 and rejection of non-identity
+encoding for all existing Frigate callers, including status-only sublabel POSTs.
+Redirects and automatic retries remain disabled. Existing review-worker
+cancellation applies to Bridge calls, and standalone/health calls have the total
+deadline. Notification failures remain isolated after observation commits.
+
 ## Security and environment compatibility
 
 Only HTTP 200 is accepted. Redirects are disabled and rejected before application

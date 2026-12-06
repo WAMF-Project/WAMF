@@ -4,6 +4,7 @@ from pathlib import Path
 
 import yaml
 
+from app.bridge_settings import bridge_timeout_seconds
 from app.config_editor import get_config_path
 from app.config_migration import migrate_config
 from app.config_secrets import apply_secrets, get_secrets_path, load_secrets
@@ -25,5 +26,6 @@ def load_runtime_config(config_path=None):
 
     path = Path(config_path or get_config_path())
     config = migrate_config(load_persisted_config(path)).config
+    bridge_timeout_seconds(config.get('bridge', {}))
     secrets = load_secrets(get_secrets_path(path))
     return apply_secrets(config, secrets)

@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.frigate_transport import FrigateTransportError, request
+from app.frigate_transport import FrigateTransportError, read_request, request
 from tests.frigate_http_mock import make_wire
 
 
@@ -79,6 +79,29 @@ def test_post_status_only_does_not_read_body(offline):
     with mocked, request('POST', 'http://fixture.invalid/', max_bytes=100, timeout=2) as response:
         assert response.status_code == 200
     assert body.reads == 0 and body.was_closed
+
+
+@pytest.mark.parametrize('status', [201, 202, 204, 299])
+def test_frigate_status_only_keeps_exact_200_default(offline, status):
+    mocked, body, _ = offline(status=status, content=b'ignored')
+    with mocked, pytest.raises(FrigateTransportError) as caught:
+        read_request('POST', 'http://fixture.invalid/', max_bytes=None, timeout=1)
+    assert caught.value.status_code == status
+    assert body.reads == 0 and body.was_closed
+
+
+@pytest.mark.parametrize('max_bytes', [None, 4])
+def test_frigate_encoding_default_unchanged(offline, max_bytes):
+    mocked, body, _ = offline(content=b'gzip', headers={'Content-Encoding': 'gzip'})
+    with mocked, pytest.raises(FrigateTransportError, match='content_encoding'):
+        read_request('POST', 'http://fixture.invalid/', max_bytes=max_bytes, timeout=1)
+    assert body.reads == 0 and body.was_closed
+
+
+def test_encoding_opt_in_cannot_enable_encoded_body_reads():
+    with pytest.raises(ValueError, match='only allowed for status-only'):
+        read_request('POST', 'http://unused.invalid/', max_bytes=4, timeout=1,
+                     allow_encoded_status=True)
 
 
 def test_running_caller_loop_rejected_without_unawaited_coroutines():

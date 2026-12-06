@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from app.bridge_settings import BRIDGE_TIMEOUT_MESSAGE, bridge_timeout_seconds
 from app.config_normalization import normalize_config
 from app.frigate_settings import CLIP_DOWNLOAD_LIMIT_MESSAGE, clip_download_limit_bytes
 from app.model_catalogue import ModelCatalogueError
@@ -324,6 +325,12 @@ def validate_config(config, *, catalogue=None):
 
     errors = _mapping_errors(config)
     readiness_issues = []
+    bridge = config.get('bridge', {})
+    if isinstance(bridge, Mapping):
+        try:
+            bridge_timeout_seconds(bridge)
+        except ValueError:
+            errors.append(ValidationIssue('bridge.timeout_seconds', BRIDGE_TIMEOUT_MESSAGE))
     _validate_webui(config, errors, readiness_issues)
     _validate_frigate(config, errors, readiness_issues)
     _validate_classification(config, errors, readiness_issues, catalogue)

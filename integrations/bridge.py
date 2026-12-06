@@ -1,7 +1,9 @@
+import json
 import logging
 import time
 
-import requests
+from app.bridge_settings import bridge_timeout_seconds
+from app.frigate_transport import FrigateTransportError, read_request
 
 logger = logging.getLogger(__name__)
 _last_warning_at = 0.0
@@ -40,21 +42,21 @@ def post_event(bridge_config, category, level, title, details=""):
     }
 
     try:
-        response = requests.post(
-            events_url,
-            json=payload,
-            timeout=bridge_config.get("timeout_seconds", 1),
+        timeout = bridge_timeout_seconds(bridge_config)
+        status_code = read_request(
+            'POST', events_url, data=json.dumps(payload),
+            headers={'Content-Type': 'application/json'}, timeout=timeout,
+            max_bytes=None, accepted_statuses=range(200, 300), allow_encoded_status=True,
         )
-    except requests.exceptions.RequestException as exc:
-        _log_failure("Bridge observation event failed: %s", exc)
+    except FrigateTransportError as exc:
+        _log_failure("Bridge observation event failed: %s", exc.code)
         return False
     except Exception as exc:
         # This integration is deliberately best-effort, including malformed
         # optional configuration or unusual HTTP client failures.
-        _log_failure("Bridge observation event failed: %s", exc)
+        _log_failure("Bridge observation event failed: %s", type(exc).__name__)
         return False
 
-    status_code = getattr(response, "status_code", None)
     if not isinstance(status_code, int) or not 200 <= status_code < 300:
         _log_failure(
             "Bridge observation event returned HTTP %s",

@@ -81,6 +81,31 @@ def test_multi_species_and_same_species_tracks_are_occurrences_not_animals(datab
     assert [row['observation_id'] is not None for row in rows(database, 'frigate_review_events')] == [True, True, True, False]
 
 
+def test_review_publication_continues_after_actual_bridge_failure(database, monkeypatch):
+    import speciesid
+    from app.frigate_transport import FrigateTransportError
+
+    evidence(database, ('a', 'b'), [('a', 'Parus major', .9), ('b', 'Cyanistes caeruleus', .95)])
+    monkeypatch.setattr(speciesid, 'DBPATH', database)
+    monkeypatch.setattr(speciesid, 'config', {'bridge': {
+        'enabled': True, 'events_url': 'http://synthetic.invalid/events'}})
+    client = Mock()
+
+    def publish(row):
+        assert len(rows(database)) == 2
+        assert rows(database, 'frigate_reviews')[0]['state'] == 'finalized'
+        speciesid.publish_grouped_observation(client, row)
+
+    with (patch('integrations.bridge.read_request', side_effect=[
+            FrigateTransportError('timeout'), 201]) as send,
+          patch('speciesid.set_sublabel') as sublabel,
+          patch('speciesid.publish_new_species')):
+        worker(database, publish=publish)
+        worker(database, publish=publish)
+    assert send.call_count == sublabel.call_count == client.publish.call_count == 2
+    assert len(rows(database)) == 2
+
+
 @pytest.mark.parametrize('change', [
     "UPDATE frigate_reviews SET end_time=NULL,state='active'",
     "UPDATE frigate_reviews SET reconciliation_status='pending'",

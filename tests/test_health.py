@@ -307,6 +307,21 @@ def test_monitor_continues_after_bridge_delivery_failure():
     assert mock_record.call_count == 2
 
 
+def test_monitor_continues_through_actual_bridge_failure_and_recovery():
+    from app.frigate_transport import FrigateTransportError
+
+    stop_event = _StopAfterWaits([False, False, True])
+    config = {'bridge': {'enabled': True, 'events_url': 'http://synthetic.invalid/events'}}
+    with (patch('app.health.load_config', return_value=config),
+          patch('app.health.calculate_system_health', side_effect=[
+              _health('healthy'), _health('degraded'), _health('healthy')]) as calculate,
+          patch('integrations.bridge.read_request', side_effect=[
+              FrigateTransportError('timeout'), 204]) as send):
+        health_monitor_loop(stop_event)
+    assert calculate.call_count == 3 and send.call_count == 2
+    assert health_module._previous_health_state == 'healthy'
+
+
 @pytest.mark.parametrize(
     "bridge_config,expected",
     [
