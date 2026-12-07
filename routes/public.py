@@ -1,9 +1,11 @@
 """Public/user-facing routes that remain available without admin auth."""
 
+import logging
 from datetime import datetime
 
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, url_for
 
+from app.log_values import log_value
 
 public_bp = Blueprint('public', __name__)
 
@@ -224,8 +226,9 @@ def show_detections_by_scientific_name(scientific_name, date, end_date):
         1,
         type=int
     )
-    webui.logger.debug("scientific_name = [%s]", scientific_name)
-    webui.logger.debug("date = [%s]", date)
+    if webui.logger.isEnabledFor(logging.DEBUG):
+        webui.logger.debug("scientific_name = [%s]", log_value(scientific_name))
+        webui.logger.debug("date = [%s]", log_value(date))
 
     if end_date is not None:
         return jsonify({"error": "Date range queries are not yet implemented."}), 501

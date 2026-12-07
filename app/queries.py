@@ -12,6 +12,7 @@ from app.db import (
 from app.db import (
     NAMES_DB_PATH as DEFAULT_NAMES_DB_PATH,
 )
+from app.log_values import log_value
 from app.retention_state import get_retention_state
 from wamf_paths import get_clips_path, get_snapshots_path
 
@@ -58,7 +59,8 @@ def get_common_name(scientific_name):
     if result:
         return result[0]
 
-    logger.debug("No common name for: %s", scientific_name)
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("No common name for: %s", log_value(scientific_name))
     return None
 
 def save_species_info(

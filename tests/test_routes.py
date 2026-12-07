@@ -1915,3 +1915,22 @@ def test_species_detection_history_has_empty_state_and_unknown_is_404(
     assert empty.status_code == 200
     assert b"No detections have been recorded for American Robin." in empty.data
     assert unknown.status_code == 404
+
+
+def test_explicit_species_refresh_preserves_cached_row_on_failure(flask_client, monkeypatch):
+    import webui
+    from app import species_metadata
+
+    _set_admin_api_auth(webui, monkeypatch)
+    token = _login_as_admin(flask_client)
+    name = 'Turdus migratorius'
+    original = webui.get_species_info(name)
+    assert original['description']
+    reply = {'extract': [], 'content_urls': {'desktop': {'page': 'https://en.wikipedia.org/wiki/Robin'}}}
+    monkeypatch.setattr(species_metadata, 'read_request', lambda *a, **kw: json.dumps(reply).encode())
+    url = '/admin/species/refresh/Turdus%20migratorius'
+    assert flask_client.post(url, data={'csrf_token': token}).status_code == 502
+    assert webui.get_species_info(name) == original
+    reply['extract'] = 'Updated robin summary.'
+    assert flask_client.post(url, data={'csrf_token': token}).status_code == 302
+    assert webui.get_species_info(name)['description'] == reply['extract']

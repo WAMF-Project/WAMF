@@ -69,9 +69,11 @@ from app.retention_presentation import (
     build_retention_presentation,
     unavailable_retention_presentation,
 )
+from app.species_metadata import MetadataError
 from app.system_events import log_system_event
 
 admin_bp = Blueprint('admin', __name__)
+
 logger = logging.getLogger(__name__)
 
 
@@ -435,12 +437,18 @@ def admin_species():
 def refresh_species_metadata(scientific_name):
     import webui
 
-    webui.refresh_species_metadata_task(scientific_name)
+    try:
+        webui.refresh_species_metadata_task(scientific_name)
+    except MetadataError:
+        log_system_event("WARN", "SPECIES", f"Metadata refresh failed for {scientific_name}")
+        return False
+    return True
 
 
 @admin_bp.route('/admin/species/refresh/<path:scientific_name>', methods=['POST'])
 def refresh_species(scientific_name):
-    refresh_species_metadata(scientific_name)
+    if not refresh_species_metadata(scientific_name):
+        return "Species metadata refresh failed", 502
 
     log_system_event(
         "INFO",
@@ -462,10 +470,7 @@ def refresh_missing_species():
         if (
             not item["description"]
             or not item["thumbnail_url"]
-        ):
-            refresh_species_metadata(
-                item["scientific_name"]
-            )
+        ) and refresh_species_metadata(item["scientific_name"]):
             refreshed += 1
 
     log_system_event(
@@ -483,15 +488,12 @@ def refresh_all_species():
 
     species = webui.get_all_species_info()
 
-    for item in species:
-        refresh_species_metadata(
-            item["scientific_name"]
-        )
+    refreshed = sum(refresh_species_metadata(item["scientific_name"]) for item in species)
 
     log_system_event(
         "INFO",
         "SPECIES",
-        f"Refreshed metadata for {len(species)} species"
+        f"Refreshed metadata for {refreshed} species"
     )
 
     return redirect(url_for('admin.admin_species'))
