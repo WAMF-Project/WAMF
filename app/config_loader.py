@@ -6,6 +6,7 @@ import yaml
 
 from app.bridge_settings import bridge_timeout_seconds
 from app.config_editor import get_config_path
+from app.config_files import read_active_text
 from app.config_migration import migrate_config
 from app.config_secrets import apply_secrets, get_secrets_path, load_secrets
 
@@ -13,7 +14,7 @@ from app.config_secrets import apply_secrets, get_secrets_path, load_secrets
 def load_persisted_config(config_path=None):
     path = Path(config_path or get_config_path())
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        loaded = yaml.safe_load(read_active_text(path)) or {}
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValueError("Configuration could not be loaded.") from exc
     if not isinstance(loaded, dict):

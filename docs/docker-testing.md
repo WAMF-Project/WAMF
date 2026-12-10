@@ -41,7 +41,23 @@ Both Compose files mount:
 The relative database and media paths in both config examples resolve beneath
 `/app`, matching these mounts. WAMF creates missing database/media directories and
 the SQLite schema. The entire config directory persists generated credentials,
-configuration edits, and timestamped config backups.
+configuration edits, protected migration recovery points and any existing historical
+backups. Ordinary saves and credential changes do not create rolling history.
+Migration recovery points remain until the administrator explicitly removes them.
+At startup, WAMF also attempts to set recognised historical configuration and
+secrets backup files to `0600`. Unsafe entries are left unchanged and reported
+as warnings; investigate warnings and remove obsolete files only after confirming
+they are no longer needed. These files may contain retired credentials, and
+changing permissions cannot undo earlier exposure. Migration recovery points
+are separate and are not automatically pruned.
+Active YAML files must be regular, single-link files owned by the container's
+effective runtime UID. Parent-directory aliases are supported, but final config
+and secrets symlinks are rejected. For upgrades using a final config symlink,
+select its resolved regular target explicitly and review the associated secrets,
+locks and recovery directory; independently symlinked secrets require administrator
+provisioning of a regular file. The documented directory bind mounts are expected
+to remain compatible, subject to S5 runtime validation. Review host/container UID
+mapping rather than making the active files broadly writable.
 
 For an empty config mount, the Docker entrypoint copies a bundled example into
 `/app/config/config.yml.example` only when that example is absent. Python then
@@ -55,7 +71,10 @@ UID, give that user write access to the three mounted directories first.
 
 ## Existing Docker installations
 
-Back up existing configuration, database, and media before changing the mounts.
+Back up existing configuration, secrets, database, and media before changing the mounts.
+Disaster recovery remains administrator-managed. Database Backup & Restore does not
+include configuration or secrets. Restoring old credentials may reactivate retired
+authentication material; review matching files and environment overrides together.
 Older Docker config examples used `/data/speciesid.db` and `/media/wamf/...`.
 Update those settings to `./data/speciesid.db`, `./media/wamf/snapshots`, and
 `./media/wamf/clips` (or the equivalent `/app/...` paths). Mount changes do not
@@ -71,7 +90,8 @@ for that installation. A fresh installation needs only the supplied mounts.
 - Build succeeds and `docker compose -f docker-compose.yml.example ps` shows WAMF running.
 - Starting with an empty config directory creates the example and configuration,
   prints a temporary password, and serves the setup/admin UI on port 7767.
-- Login, password changes, config saves/backups, and Admin Restart work.
+- Login, password changes, atomic config saves and Admin Restart work without
+  generating rolling configuration or secrets backups.
 - After configuration, logs report `MQTT event subscription ready`; the first
   qualifying live bird event is classified and appears in the UI.
 - `data/speciesid.db`, `media/wamf/snapshots`, and `media/wamf/clips` exist on the host.

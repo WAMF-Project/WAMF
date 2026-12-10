@@ -888,10 +888,6 @@ def test_retention_controls_use_compact_explicit_labels_and_accurate_help(
             "system_events_min_rows",
             "Minimum number of recent system events to keep regardless of age.",
         ),
-        (
-            "config_backups_max_files",
-            "Number of previous configuration backups to retain.",
-        ),
     ):
         assert f'aria-describedby="{field_name}_help"' in storage
         assert f'<small id="{field_name}_help">{help_text}</small>' in storage
@@ -2018,3 +2014,34 @@ def test_discovery_then_explicit_camera_save_uses_ids_only(
     assert response.status_code == 302
     assert yaml.safe_load(config_path.read_text())['frigate']['camera'] == ['missing_saved', 'Exact_ID']
     assert 'Friendly birds' not in config_path.read_text() + secrets_path.read_text()
+
+
+@pytest.mark.parametrize('encoding', ['form', 'json'])
+def test_obsolete_config_backup_setting_is_accepted_removed_and_not_rendered(
+    flask_client, tmp_path, monkeypatch, encoding
+):
+    config = ready_config()
+    config['retention']['custom_policy'] = {'preserved': True}
+    path, _ = configure_paths(tmp_path, monkeypatch, config=config)
+    disable_runtime_reload(monkeypatch)
+    if encoding == 'form':
+        response = flask_client.post('/admin/config/save', data={
+            'config_backups_max_files': 'not-an-integer-anymore', 'mqtt_host': 'new-broker',
+        })
+        assert response.status_code == 302
+    else:
+        config['retention']['config_backups_max_files'] = 'ignored'
+        response = flask_client.post('/admin/config/save', json={
+            'config_content': yaml.safe_dump(config, sort_keys=False),
+        })
+        assert response.status_code == 200
+        assert response.json['success']
+    saved = yaml.safe_load(path.read_text())
+    assert 'config_backups_max_files' not in saved['retention']
+    assert saved['retention']['snapshots_days'] == 90
+    assert saved['retention']['custom_policy'] == {'preserved': True}
+    html = flask_client.get('/admin/config').get_data(as_text=True)
+    assert 'name="config_backups_max_files"' not in html
+    assert 'Number of previous configuration backups to retain.' not in html
+    assert not list(tmp_path.glob('*.bak'))
+    assert not (tmp_path / 'recovery').exists()

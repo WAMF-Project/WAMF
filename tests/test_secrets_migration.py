@@ -5,7 +5,7 @@ import pytest
 import yaml
 from werkzeug.security import generate_password_hash
 
-from app import bootstrap, config_editor, config_persistence
+from app import bootstrap, config_persistence
 from app.config_migration import CURRENT_CONFIG_VERSION
 from app.config_persistence import ConfigPersistenceTransaction, ConfigWriteError
 
@@ -82,7 +82,7 @@ def test_secrets_write_failure_never_changes_config(migration_path, monkeypatch)
         bootstrap.bootstrap_config()
     assert migration_path.read_text() == original
     assert not (migration_path.parent / "secrets.yml").exists()
-    assert config_editor.get_config_backup_paths(migration_path) == []
+    assert list(migration_path.parent.glob(migration_path.name + ".*.bak")) == []
 
 
 def test_partial_migration_recovers_without_reverting_or_rewriting_secrets(
@@ -114,17 +114,17 @@ def test_partial_migration_recovers_without_reverting_or_rewriting_secrets(
     runtime = bootstrap.bootstrap_config()
     assert runtime["mqtt"]["authentication"]["password"] == "NEW-EMBEDDED"
     assert secrets_path.read_bytes() == first_secrets
-    assert config_editor.get_config_backup_paths(secrets_path) == []
+    assert list(secrets_path.parent.glob(secrets_path.name + ".*.bak")) == []
     assert "password" not in yaml.safe_load(migration_path.read_text())["mqtt"]["authentication"]
 
     config_after_recovery = migration_path.read_bytes()
-    config_backups = config_editor.get_config_backup_paths(migration_path)
+    config_backups = list(migration_path.parent.glob(migration_path.name + ".*.bak"))
     runtime_again = bootstrap.bootstrap_config()
     assert runtime_again == runtime
     assert migration_path.read_bytes() == config_after_recovery
     assert secrets_path.read_bytes() == first_secrets
-    assert config_editor.get_config_backup_paths(migration_path) == config_backups
-    assert config_editor.get_config_backup_paths(secrets_path) == []
+    assert list(migration_path.parent.glob(migration_path.name + ".*.bak")) == config_backups
+    assert list(secrets_path.parent.glob(secrets_path.name + ".*.bak")) == []
 
 
 def test_v1_alias_migration_precedes_secret_extraction(migration_path):
@@ -173,24 +173,23 @@ def test_active_lock_backup_and_config_migration_backup_permissions(migration_pa
         secrets_path,
         Path(f"{secrets_path}.lock"),
     ]
-    config_backups = [Path(path) for path in config_editor.get_config_backup_paths(migration_path)]
-    assert len(config_backups) == 1
-    assert sentinel in config_backups[0].read_text()
-    artifacts.extend(config_backups)
+    config_backups = [Path(path) for path in list(migration_path.parent.glob(migration_path.name + ".*.bak"))]
+    assert config_backups == []
+    point, = (migration_path.parent / "recovery").glob("migration-*")
+    assert sentinel in (point / "config.yml").read_text()
+    artifacts.extend(point.iterdir())
     assert all((path.stat().st_mode & 0o777) == 0o600 for path in artifacts)
 
 
-def test_secrets_backups_are_private_and_follow_retention(tmp_path):
+def test_secrets_updates_are_private_without_history(tmp_path):
     path = tmp_path / "secrets.yml"
     for value in range(5):
         config_persistence.persist_config(
             {"secrets_version": 1, "api": {"token_hash": f"hash-{value}"}},
             path,
-            backup_limit=2,
         )
-    backups = [Path(item) for item in config_persistence.get_config_backup_paths(path)]
-    assert len(backups) == 2
-    assert all((item.stat().st_mode & 0o777) == 0o600 for item in backups)
+    backups = [Path(item) for item in tmp_path.glob("secrets.yml.*.bak")]
+    assert backups == []
     assert (path.stat().st_mode & 0o777) == 0o600
 
 
@@ -199,9 +198,9 @@ def test_secret_temporary_file_is_0600(tmp_path, monkeypatch):
     observed_modes = []
     real_replace = os.replace
 
-    def inspect_then_replace(source, target):
-        observed_modes.append(Path(source).stat().st_mode & 0o777)
-        return real_replace(source, target)
+    def inspect_then_replace(source, target, **kwargs):
+        observed_modes.append(os.stat(source, dir_fd=kwargs.get("src_dir_fd")).st_mode & 0o777)
+        return real_replace(source, target, **kwargs)
 
     monkeypatch.setattr(config_persistence.os, "replace", inspect_then_replace)
     config_persistence.persist_config(
@@ -219,7 +218,7 @@ def test_first_secrets_creation_has_no_backup(migration_path):
     bootstrap.bootstrap_config()
     secrets_path = migration_path.parent / "secrets.yml"
     assert yaml.safe_load(secrets_path.read_text()) == {"secrets_version": 1}
-    assert config_editor.get_config_backup_paths(secrets_path) == []
+    assert list(secrets_path.parent.glob(secrets_path.name + ".*.bak")) == []
 
 
 def test_startup_error_and_logs_do_not_expose_malformed_secret_value(

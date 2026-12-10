@@ -1,7 +1,6 @@
-from copy import deepcopy
 import multiprocessing
+from copy import deepcopy
 from pathlib import Path
-import re
 
 import pytest
 import yaml
@@ -19,7 +18,7 @@ def _mode(path):
     return Path(path).stat().st_mode & 0o777
 
 
-def test_atomic_write_preserves_mapping_and_creates_restrictive_backup(tmp_path):
+def test_atomic_write_preserves_mapping_without_history(tmp_path):
     config_path = tmp_path / "config.yml"
     previous = "# previous config\nvalue: old\n"
     config_path.write_text(previous)
@@ -32,13 +31,9 @@ def test_atomic_write_preserves_mapping_and_creates_restrictive_backup(tmp_path)
     assert yaml.safe_load(config_path.read_text()) == candidate
     assert candidate == original
     assert _mode(config_path) == 0o600
-    assert result.backup_path.read_text() == previous
-    assert _mode(result.backup_path) == 0o600
+    assert result.config_path == config_path
     assert _mode(f"{config_path}.lock") == 0o600
-    assert re.fullmatch(
-        r"config\.yml\.\d{8}-\d{6}-\d{6}\.bak",
-        result.backup_path.name,
-    )
+    assert not list(tmp_path.glob("config.yml.*.bak"))
     assert not list(tmp_path.glob(".config.yml.*.tmp"))
 
 
@@ -65,7 +60,7 @@ def test_serialization_failure_leaves_active_config_untouched(tmp_path):
         config_persistence.persist_config({"value": object()}, config_path)
 
     assert config_path.read_bytes() == previous
-    assert config_persistence.get_config_backup_paths(config_path) == []
+    assert not list(tmp_path.glob("config.yml.*.bak"))
 
 
 def test_temporary_write_failure_cleans_up_and_leaves_active_config(
@@ -85,28 +80,24 @@ def test_temporary_write_failure_cleans_up_and_leaves_active_config(
         config_persistence.persist_config(
             {"value": "new"},
             config_path,
-            create_backup=False,
         )
 
     assert config_path.read_bytes() == previous
     assert not list(tmp_path.glob(".config.yml.*.tmp"))
 
 
-def test_backup_failure_leaves_active_config_untouched(tmp_path, monkeypatch):
+def test_existing_history_does_not_block_or_change_on_save(tmp_path):
     config_path = tmp_path / "config.yml"
-    previous = b"value: old\n"
-    config_path.write_bytes(previous)
-
-    def fail_backup(_config_path):
-        raise config_persistence.ConfigBackupError("Backup failed.")
-
-    monkeypatch.setattr(config_persistence, "_create_backup", fail_backup)
-
-    with pytest.raises(config_persistence.ConfigBackupError):
-        config_persistence.persist_config({"value": "new"}, config_path)
-
-    assert config_path.read_bytes() == previous
-    assert not list(tmp_path.glob(".config.yml.*.tmp"))
+    config_path.write_text("value: old\n")
+    historical = tmp_path / "config.yml.20200101-000000.bak"
+    historical.write_bytes(b"synthetic recovery material")
+    historical.chmod(0o400)
+    before = historical.stat()
+    config_persistence.persist_config({"value": "new"}, config_path)
+    assert historical.read_bytes() == b"synthetic recovery material"
+    assert historical.stat().st_mtime_ns == before.st_mtime_ns
+    assert _mode(historical) == 0o400
+    assert list(tmp_path.glob("config.yml.*.bak")) == [historical]
 
 
 def test_replacement_failure_cleans_up_and_leaves_active_config(
@@ -117,7 +108,7 @@ def test_replacement_failure_cleans_up_and_leaves_active_config(
     previous = b"value: old\n"
     config_path.write_bytes(previous)
 
-    def fail_replace(_source, _target):
+    def fail_replace(_source, _target, **kwargs):
         raise OSError("replace failed")
 
     monkeypatch.setattr(config_persistence.os, "replace", fail_replace)

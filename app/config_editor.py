@@ -1,15 +1,13 @@
-from datetime import datetime
 import os
 import re
 from pathlib import Path
 
 import yaml
 
+from app.config_files import inspect_active, read_active_text, resolve_active_path
 from app.config_migration import migrate_config, require_structurally_valid_migration
 from app.config_persistence import (
     ConfigPersistenceTransaction,
-    get_config_backup_paths as _get_config_backup_paths,
-    prune_config_backups as _prune_config_backups,
 )
 from app.config_secrets import (
     empty_secrets,
@@ -22,16 +20,18 @@ from app.config_secrets import (
 )
 from app.config_validation import validate_config
 
-
 SENSITIVE_CONFIG_BLOCKS = {'admin', 'api'}
-DEFAULT_CONFIG_BACKUPS_MAX_FILES = 10
 
 
 def get_config_path():
     override = os.environ.get('WHOSATMYFEEDER_CONFIG')
     if override is not None:
-        return str(Path(override).expanduser().resolve())
-    return str(Path(__file__).resolve().parent.parent / 'config/config.yml')
+        path = resolve_active_path(override)
+        inspect_active(path, absent=True)
+        return str(path)
+    path = Path(__file__).resolve().parent.parent / 'config/config.yml'
+    inspect_active(path, absent=True)
+    return str(path)
 
 
 def _without_sensitive_blocks(config_content):
@@ -69,34 +69,11 @@ def strip_admin_config_block(config_content):
 
 
 def load_config_file_content():
-    with open(get_config_path(), 'r') as config_file:
-        return config_file.read()
+    return read_active_text(get_config_path())
 
 
 def load_config_from_content(config_content):
     return yaml.safe_load(config_content) or {}
-
-
-def get_config_backups_max_files(config):
-    retention_config = (config or {}).get('retention', {})
-    return max(
-        int(
-            retention_config.get(
-                'config_backups_max_files',
-                DEFAULT_CONFIG_BACKUPS_MAX_FILES,
-            )
-        ),
-        0,
-    )
-
-
-def get_config_backup_paths(config_path=None):
-    config_path = config_path or get_config_path()
-    return _get_config_backup_paths(config_path)
-
-
-def prune_config_backups(config_path=None, max_files=DEFAULT_CONFIG_BACKUPS_MAX_FILES):
-    return _prune_config_backups(config_path or get_config_path(), max_files)
 
 
 def get_existing_admin_config():
@@ -143,10 +120,7 @@ def _persist_composed_config(transaction, config_content, admin_config, api_conf
     validation = validate_config(migration.config)
     require_structurally_valid_migration(migration, validation)
     sanitized = sanitize_config(migration.config)
-    transaction.write(
-        sanitized,
-        backup_limit=get_config_backups_max_files(migration.config),
-    )
+    transaction.write(sanitized)
 
 
 def write_config_preserving_admin(config_content, admin_config=None, api_config=None, reload_callback=None,
@@ -189,11 +163,7 @@ def write_config_preserving_admin(config_content, admin_config=None, api_config=
             extracted = merge_embedded_secrets(current_config, existing_secrets)
             updated_secrets = secret_updates(submitted, extracted.secrets)
             if not secrets_existed or updated_secrets != existing_secrets:
-                secrets_transaction.write(
-                    updated_secrets,
-                    create_backup=secrets_existed,
-                    backup_limit=get_config_backups_max_files(current_config),
-                )
+                secrets_transaction.write(updated_secrets)
         _persist_composed_config(
             transaction,
             editable_content,
@@ -221,7 +191,6 @@ def _update_secret(section, field, value):
     """Persist one already-prepared secret through the shared transaction."""
 
     config_path = Path(get_config_path())
-    current_config = load_config_from_content(config_path.read_text(encoding="utf-8"))
     secrets_path = get_secrets_path(config_path)
     with ConfigPersistenceTransaction(secrets_path) as transaction:
         existed = secrets_path.exists()
@@ -233,21 +202,4 @@ def _update_secret(section, field, value):
         updated = dict(existing)
         updated[section] = dict(updated.get(section) or {})
         updated[section][field] = value
-        transaction.write(
-            validate_secrets(updated),
-            create_backup=existed,
-            backup_limit=get_config_backups_max_files(current_config),
-        )
-
-
-def get_config_file_metadata():
-    config_path = get_config_path()
-
-    return {
-        'config_path': config_path,
-        'file_size': os.path.getsize(config_path),
-        'last_modified': datetime.fromtimestamp(
-            os.path.getmtime(config_path)
-        ).strftime("%Y-%m-%d %H:%M:%S"),
-        'backup_count': len(get_config_backup_paths(config_path)),
-    }
+        transaction.write(validate_secrets(updated))

@@ -13,7 +13,7 @@ def _write_backup(path, age_offset):
     os.utime(path, (timestamp, timestamp))
 
 
-def test_write_config_preserving_admin_prunes_old_config_backups(
+def test_write_config_preserving_admin_preserves_all_history(
     monkeypatch,
     tmp_path,
 ):
@@ -49,14 +49,15 @@ retention:
 
     backup_names = {
         Path(path).name
-        for path in config_editor.get_config_backup_paths(str(config_path))
+        for path in tmp_path.glob("config.yml.*.bak")
     }
     updated = yaml.safe_load(config_path.read_text())
 
-    assert len(backup_names) == 2
-    assert oldest_backup.name not in backup_names
-    assert middle_backup.name not in backup_names
+    assert len(backup_names) == 3
+    assert oldest_backup.name in backup_names
+    assert middle_backup.name in backup_names
     assert newest_backup.name in backup_names
+    assert "config_backups_max_files" not in updated["retention"]
     assert updated["config_version"] == CURRENT_CONFIG_VERSION
     assert updated["mqtt"]["host"] == "mqtt.local"
     assert "mqtt_server" not in updated["frigate"]
@@ -68,19 +69,17 @@ retention:
     assert secrets["api"]["token_hash"] == "keep-token"
 
 
-def test_prune_config_backups_allows_zero_retained_backups(tmp_path):
+def test_obsolete_zero_retention_never_prunes_history(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yml"
-    config_path.write_text("config_version: 2\nmqtt:\n  host: localhost\n")
-    backup_path = tmp_path / "config.yml.20260101-000000.bak"
-    backup_path.write_text("backup\n")
-
-    deleted_count = config_editor.prune_config_backups(
-        str(config_path),
-        max_files=0,
-    )
-
-    assert deleted_count == 1
-    assert not backup_path.exists()
+    config_path.write_text("config_version: 2\nretention: {config_backups_max_files: 0}\n")
+    monkeypatch.setenv("WHOSATMYFEEDER_CONFIG", str(config_path))
+    backup = tmp_path / "config.yml.20200101-000000.bak"
+    backup.write_bytes(b"synthetic recovery material")
+    for _ in range(2):
+        config_editor.write_config_preserving_admin(config_path.read_text())
+    assert backup.read_bytes() == b"synthetic recovery material"
+    assert list(tmp_path.glob("config.yml.*.bak")) == [backup]
+    assert not (tmp_path / "recovery").exists()
 
 
 def test_raw_editor_blank_mqtt_secrets_preserve_and_new_values_replace(

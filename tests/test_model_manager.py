@@ -92,6 +92,8 @@ def test_explicit_selection_preserves_config_and_running_model(context):
     assert state['models'][1]['selected'] and not state['models'][1]['active']
     assert runtime.classifier.model_id is None
     reload.assert_called_once()
+    assert not list(path.parent.glob("*.bak"))
+    assert not (path.parent / "recovery").exists()
 
 
 @pytest.mark.parametrize('kind', ['missing', 'invalid', 'unknown_id', 'unknown_version'])

@@ -63,7 +63,6 @@ FIELDS = (
     ),
     SettingsField("system_events_days", ("retention", "system_events_days"), "integer", 90),
     SettingsField("system_events_min_rows", ("retention", "system_events_min_rows"), "integer", 1000),
-    SettingsField("config_backups_max_files", ("retention", "config_backups_max_files"), "integer", 10),
     SettingsField("mqtt_host", ("mqtt", "host")),
     SettingsField("mqtt_port", ("mqtt", "port"), "integer", 1883),
     SettingsField("mqtt_topic_prefix", ("mqtt", "topic_prefix"), default="frigate"),

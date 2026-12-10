@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from app.config_files import read_active_text
 
 CURRENT_SECRETS_VERSION = 1
 
@@ -132,10 +133,10 @@ def load_secrets(path):
     """Load and validate a secrets file, or return an empty v1 document."""
 
     path = Path(path)
-    if not path.exists():
-        return empty_secrets()
     try:
-        content = path.read_text(encoding="utf-8")
+        content = read_active_text(path, absent=True)
+        if content is None:
+            return empty_secrets()
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise SecretsValidationError("Secrets could not be loaded.") from exc
     return parse_secrets_content(content)

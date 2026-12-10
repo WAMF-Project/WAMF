@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 
-
 LEGACY_CONFIG_VERSION = 1
 CANONICAL_MQTT_CONFIG_VERSION = 2
 CURRENT_CONFIG_VERSION = CANONICAL_MQTT_CONFIG_VERSION
@@ -146,6 +145,14 @@ def migrate_config(config):
             raise ConfigMigrationError(
                 "Configuration migration did not produce the expected version."
             )
+
+    # Retire the old rolling-history control at the canonical migration
+    # boundary, including already-versioned installations. No schema bump or
+    # replacement runtime setting is needed. Preserve all other user fields.
+    retention = migrated.get("retention")
+    if isinstance(retention, Mapping) and "config_backups_max_files" in retention:
+        retention.pop("config_backups_max_files")
+        changed = True
 
     return ConfigMigrationResult(
         config=migrated,

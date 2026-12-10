@@ -1233,6 +1233,8 @@ admin:
     )
     assert old_response.status_code == 401
     assert new_response.status_code == 200
+    assert not list(tmp_path.glob("*.bak"))
+    assert not (tmp_path / "recovery").exists()
 
 
 def test_admin_login_rejects_external_next_url(flask_client, monkeypatch):
@@ -1687,6 +1689,8 @@ admin:
     persisted_config = yaml.safe_load(config_path.read_text())
     assert persisted_config["admin"]["session_secret"] == "test-secret"
     assert persisted_config["admin"]["password_hash"] == "old-hash"
+    assert not list(tmp_path.glob("*.bak"))
+    assert not (tmp_path / "recovery").exists()
 
 
 def test_change_password_page_renders_admin_status_sidebar(flask_client, monkeypatch):

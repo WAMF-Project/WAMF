@@ -7,7 +7,8 @@ from pathlib import Path
 import yaml
 from werkzeug.security import generate_password_hash
 
-from app.config_editor import get_config_backups_max_files, get_config_path
+from app.config_editor import get_config_path
+from app.config_files import inspect_active
 from app.config_migration import (
     ConfigMigrationError,
     migrate_config,
@@ -17,7 +18,9 @@ from app.config_persistence import (
     ConfigPersistenceError,
     ConfigPersistenceTransaction,
     ensure_private_file,
+    harden_config_backups,
 )
+from app.config_recovery import capture_migration_recovery
 from app.config_secrets import (
     apply_secrets,
     empty_secrets,
@@ -47,21 +50,24 @@ def _unconfigured(value, example):
 
 def bootstrap_config():
     path = Path(get_config_path())
+    inspect_active(path, absent=True)
+    inspect_active(get_secrets_path(path), absent=True)
     if not path.exists() and 'WHOSATMYFEEDER_CONFIG' in os.environ:
         raise ValueError(f'WHOSATMYFEEDER_CONFIG file does not exist: {path}')
     path.parent.mkdir(parents=True, exist_ok=True)
     with ConfigPersistenceTransaction(path) as transaction:
+        harden_config_backups(path, get_secrets_path(path), transaction)
         return _bootstrap_locked(path, transaction)
 
 
 def _bootstrap_locked(path, transaction):
-    if not path.exists():
+    fresh_installation = not path.exists()
+    if fresh_installation:
         example = REPO_ROOT / 'config/config.yml.example'
         example_content = example.read_text(encoding='utf-8')
         example_config = yaml.safe_load(example_content) or {}
         transaction.write(
             example_config,
-            create_backup=False,
             rendered_content=example_content,
         )
         print(f'Created {path} from the example. Review external settings before starting WAMF.', flush=True)
@@ -82,12 +88,8 @@ def _bootstrap_locked(path, transaction):
     password = None
     with ConfigPersistenceTransaction(secrets_path) as secrets_transaction:
         secrets_existed = secrets_path.exists()
-        if secrets_existed:
-            existing_secrets = parse_secrets_content(
-                secrets_transaction.read_text()
-            )
-        else:
-            existing_secrets = empty_secrets()
+        secrets_text = secrets_transaction.read_text() if secrets_existed else None
+        existing_secrets = parse_secrets_content(secrets_text) if secrets_existed else empty_secrets()
 
         extraction = merge_embedded_secrets(
             migration.config,
@@ -112,10 +114,6 @@ def _bootstrap_locked(path, transaction):
             raise ValueError('admin.password_hash has a malformed or unsupported credential format')
         if not token_missing and not valid_credential_hash(api.get('token_hash'), for_api=True):
             raise ValueError('api.token_hash has a malformed or unsupported credential format')
-        ensure_private_file(path)
-        ensure_private_file(transaction.lock_path)
-        if secrets_existed:
-            ensure_private_file(secrets_path)
         if admin.get('auth_enabled', False):
             env_secret = os.environ.get('WAMF_SECRET_KEY')
             if env_secret and is_placeholder(env_secret):
@@ -135,28 +133,32 @@ def _bootstrap_locked(path, transaction):
                 )
 
         secrets_candidate = validate_secrets(secrets_candidate)
+        sanitized = extraction.config
+        sanitized_validation = validate_config(sanitized)
+        if sanitized_validation.errors:
+            fields = ", ".join(issue.field for issue in sanitized_validation.errors)
+            raise ValueError(f"Configuration is structurally invalid: {fields}")
+
+        migration_needed = migration.migrated or bool(extraction.embedded_paths)
+        if not fresh_installation and migration_needed:
+            capture_migration_recovery(
+                transaction, secrets_transaction, config_text=content,
+                secrets_text=secrets_text, source_version=migration.source_version,
+                target_version=migration.target_version,
+            )
+        transaction.verify_lock()
+        secrets_transaction.verify_lock()
+        ensure_private_file(path, directory=transaction._directory_descriptor)
+        if secrets_existed:
+            ensure_private_file(secrets_path, directory=secrets_transaction._directory_descriptor)
         # Credentials are always made durable before config sanitization.
         if not secrets_existed or secrets_candidate != existing_secrets:
-            secrets_transaction.write(
-                secrets_candidate,
-                create_backup=secrets_existed,
-                backup_limit=get_config_backups_max_files(extraction.config),
-            )
-
-    sanitized = extraction.config
-    sanitized_validation = validate_config(sanitized)
-    if sanitized_validation.errors:
-        fields = ", ".join(issue.field for issue in sanitized_validation.errors)
-        raise ValueError(f"Configuration is structurally invalid: {fields}")
-
-    if migration.migrated or extraction.embedded_paths:
-        transaction.write(
-            sanitized,
-            backup_limit=get_config_backups_max_files(sanitized),
-        )
-
-    ensure_private_file(secrets_path)
-    ensure_private_file(f"{secrets_path}.lock")
+            secrets_transaction.write(secrets_candidate)
+        transaction.verify_lock()
+        secrets_transaction.verify_lock()
+        if migration_needed:
+            transaction.write(sanitized)
+        ensure_private_file(secrets_path, directory=secrets_transaction._directory_descriptor)
 
     config = apply_secrets(sanitized, secrets_candidate)
     if password:

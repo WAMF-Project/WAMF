@@ -1,26 +1,34 @@
 """Process-safe filesystem persistence for WAMF YAML state.
 
 Each target uses a persistent sibling ``<config>.lock`` file. Its descriptor is
-held for the complete backup/write/replace transaction and released when the
+held for the complete write/replace transaction and released when the
 transaction context exits.
 """
 
+import errno
+import fcntl
+import logging
+import os
+import re
+import stat
+import time
+import uuid
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
-import fcntl
-import glob
-import logging
-import os
 from pathlib import Path
-import tempfile
-import time
 
 import yaml
 
+from app.config_files import (
+    ActiveFileError,
+    active_descriptor,
+    inspect_active,
+    protect_active,
+    read_active_text,
+    validate_entry,
+)
 
-BACKUP_TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S-%f"
 DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 FILE_MODE = 0o600
 logger = logging.getLogger(__name__)
@@ -43,7 +51,7 @@ class ConfigLockTimeoutError(ConfigLockError):
 
 
 class ConfigBackupError(ConfigPersistenceError):
-    """The previous active configuration could not be backed up."""
+    """Historical configuration recovery material could not be protected."""
 
 
 class ConfigReadError(ConfigPersistenceError):
@@ -57,35 +65,137 @@ class ConfigWriteError(ConfigPersistenceError):
 @dataclass(frozen=True)
 class ConfigPersistenceResult:
     config_path: Path
-    backup_path: Path | None
 
 
-def ensure_private_file(path):
+def ensure_private_file(path, *, directory=None):
     """Set an existing persistence artifact to 0600 only when necessary."""
 
-    path = Path(path)
-    if path.exists() and (path.stat().st_mode & 0o777) != FILE_MODE:
-        path.chmod(FILE_MODE)
+    protect_active(path, directory=directory)
 
 
-def get_config_backup_paths(config_path):
-    """Return existing backups newest-first, preserving the established pattern."""
+def _verify_backup_descriptor(directory, name, descriptor, inspected):
+    opened = os.fstat(descriptor)
+    current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if (not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1 or opened.st_uid != os.geteuid()
+            or (opened.st_dev, opened.st_ino)
+            != (inspected.st_dev, inspected.st_ino)
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
+        raise ConfigBackupError("Historical configuration backup changed.")
+    return opened
 
-    return sorted(
-        glob.glob(f"{config_path}.*.bak"),
-        key=os.path.getmtime,
-        reverse=True,
+
+def _historical_backup_patterns(config_path, secrets_path=None):
+    """Return anchored names supported by the historical persistence format."""
+    patterns = []
+    for path in (Path(config_path), Path(secrets_path) if secrets_path else None):
+        if path is not None:
+            if path.parent.absolute() != Path(config_path).parent.absolute():
+                raise ConfigBackupError(
+                    "Historical backup paths must share the configuration directory."
+                )
+            patterns.append(re.compile(
+                re.escape(path.name) + r"\.(?:backup|bak|\d{8}-\d{6}(?:-\d{6})?\.bak)"
+            ))
+    return patterns
+
+
+def _backup_warning(name, reason):
+    logger.warning(
+        "Could not safely protect historical backup %s: %s; review its permissions and ownership",
+        name, reason,
     )
 
 
-def prune_config_backups(config_path, max_files):
-    """Remove backups beyond the configured newest-first retention count."""
+def _verify_historical_directory(directory, directory_path):
+    pinned = os.fstat(directory)
+    current = os.stat(directory_path, follow_symlinks=False)
+    if (pinned.st_dev, pinned.st_ino) != (current.st_dev, current.st_ino):
+        raise ConfigBackupError(
+            "Configuration storage directory changed during historical backup inspection."
+        )
 
-    backups = get_config_backup_paths(config_path)
-    expired = backups[max_files:]
-    for backup_path in expired:
-        os.remove(backup_path)
-    return len(expired)
+
+def harden_config_backups(config_path, secrets_path=None, transaction=None):
+    """Restrict recognised historical backups without reading or pruning them.
+
+    Candidate-specific failures are logged and do not block startup. The
+    bootstrap transaction's pinned directory is reused when supplied; loss of
+    that directory identity remains a security-critical error.
+    """
+    path = Path(config_path).absolute()
+    patterns = _historical_backup_patterns(path, secrets_path)
+    owns_directory = transaction is None
+    directory = None
+    try:
+        if transaction is not None:
+            transaction.verify_lock()
+            directory = transaction._directory_descriptor
+            if directory is None:
+                raise ConfigBackupError("Configuration storage lock is not available.")
+        else:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        _verify_historical_directory(directory, path.parent)
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            _verify_historical_directory(directory, path.parent)
+            if transaction is not None:
+                transaction.verify_lock()
+            _backup_warning(path.parent.name, "directory entries could not be listed")
+            return
+        for name in names:
+            if not any(pattern.fullmatch(name) for pattern in patterns):
+                continue
+            descriptor = None
+            try:
+                inspected = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(inspected.st_mode):
+                    raise ValueError("entry is not a regular file")
+                if inspected.st_nlink != 1:
+                    raise ValueError("entry has unexpected hard links")
+                if inspected.st_uid != os.geteuid():
+                    raise ValueError("entry has unexpected ownership")
+                descriptor = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
+                )
+                opened = _verify_backup_descriptor(directory, name, descriptor, inspected)
+                if stat.S_IMODE(opened.st_mode) != FILE_MODE:
+                    os.fchmod(descriptor, FILE_MODE)
+                protected = _verify_backup_descriptor(directory, name, descriptor, inspected)
+                if stat.S_IMODE(protected.st_mode) != FILE_MODE:
+                    raise ValueError("permissions remain broader than 0600")
+            except (OSError, ConfigBackupError, ValueError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else _historical_os_error_reason(exc)
+                _backup_warning(name, reason)
+            finally:
+                if descriptor is not None:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        _backup_warning(name, "file descriptor could not be closed cleanly")
+        _verify_historical_directory(directory, path.parent)
+        if transaction is not None:
+            transaction.verify_lock()
+    except ConfigBackupError:
+        raise
+    except OSError:
+        # Failure to establish or retain the active configuration directory
+        # boundary is distinct from a problem with one historical candidate.
+        raise ConfigBackupError("Configuration storage directory could not be verified.") from None
+    finally:
+        if owns_directory and directory is not None:
+            os.close(directory)
+
+
+def _historical_os_error_reason(exc):
+    if isinstance(exc, FileNotFoundError):
+        return "entry disappeared during inspection"
+    if isinstance(exc, PermissionError):
+        return "permission change or inspection was denied"
+    if isinstance(exc, OSError) and exc.errno == errno.ELOOP:
+        return "entry is a symbolic link or changed during inspection"
+    return "entry could not be safely inspected or protected"
 
 
 def _serialize_config(config, rendered_content=None):
@@ -109,71 +219,42 @@ def _serialize_config(config, rendered_content=None):
         ) from exc
 
 
-def _create_backup(config_path):
-    backup_path = Path(
-        f"{config_path}.{datetime.now().strftime(BACKUP_TIMESTAMP_FORMAT)}.bak"
-    )
-    descriptor = None
-    try:
-        previous_content = config_path.read_bytes()
-        descriptor = os.open(
-            backup_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            FILE_MODE,
-        )
-        os.fchmod(descriptor, FILE_MODE)
-        backup_file = os.fdopen(descriptor, "wb")
-        descriptor = None
-        with backup_file:
-            backup_file.write(previous_content)
-            backup_file.flush()
-            os.fsync(backup_file.fileno())
-        return backup_path
-    except OSError as exc:
-        if descriptor is not None:
-            os.close(descriptor)
-        try:
-            backup_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise ConfigBackupError(
-            "The previous configuration could not be backed up."
-        ) from exc
-
-
-def _write_temporary_file(config_path, content):
+def _write_temporary_file(config_path, content, directory):
     descriptor = None
     temporary_path = None
+    temporary_identity = None
     try:
-        descriptor, name = tempfile.mkstemp(
-            dir=config_path.parent,
-            prefix=f".{config_path.name}.",
-            suffix=".tmp",
-        )
-        temporary_path = Path(name)
+        name = f".{config_path.name}.{uuid.uuid4().hex}.tmp"
+        descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             FILE_MODE, dir_fd=directory)
+        temporary_path = config_path.parent / name
+        temporary_identity = os.fstat(descriptor)
+        validate_entry(temporary_path, temporary_identity)
         os.fchmod(descriptor, FILE_MODE)
         with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
             descriptor = None
             temporary_file.write(content)
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
-        return temporary_path
-    except (OSError, UnicodeError) as exc:
+        return temporary_path, temporary_identity
+    except (OSError, UnicodeError, ActiveFileError):
         if descriptor is not None:
             os.close(descriptor)
-        if temporary_path is not None:
+        if temporary_path is not None and temporary_identity is not None:
             try:
-                temporary_path.unlink(missing_ok=True)
+                entry = os.stat(temporary_path.name, dir_fd=directory, follow_symlinks=False)
+                if (entry.st_dev, entry.st_ino) == (temporary_identity.st_dev, temporary_identity.st_ino):
+                    os.unlink(temporary_path.name, dir_fd=directory)
             except OSError:
                 pass
         raise ConfigWriteError(
             "The candidate configuration could not be written."
-        ) from exc
+        ) from None
 
 
 def _fsync_directory(directory):
     try:
-        descriptor = os.open(directory, os.O_RDONLY)
+        descriptor = os.dup(directory) if isinstance(directory, int) else os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(descriptor)
         finally:
@@ -185,65 +266,169 @@ def _fsync_directory(directory):
 
 
 class ConfigPersistenceTransaction:
-    """A bounded, process-safe transaction for one explicit config target."""
+    """A bounded transaction using a persistent, verified sibling lock.
+
+    The absolute directory path is pinned without following its final symlink.
+    Configured aliases are resolved by config_editor before reaching this API.
+    Ancestors and directory writers (including same-UID processes) are trusted;
+    no directory ownership/mode restrictions are imposed. Docker mounts must
+    support flock and retain a lock owned by the effective WAMF UID.
+    """
 
     def __init__(self, config_path, lock_timeout=DEFAULT_LOCK_TIMEOUT_SECONDS):
-        self.config_path = Path(config_path)
+        self.config_path = Path(config_path).absolute()
         self.lock_path = Path(f"{self.config_path}.lock")
         self.lock_timeout = lock_timeout
         self._lock_descriptor = None
+        self._directory_descriptor = None
+        self._directory_path = self.config_path.parent.absolute()
+        self._lock_acquired = False
+        self._active_identity = None
+
+    def _verify_lock_file(self):
+        opened = os.fstat(self._lock_descriptor)
+        entry = os.stat(self.lock_path.name, dir_fd=self._directory_descriptor,
+                        follow_symlinks=False)
+        directory = os.fstat(self._directory_descriptor)
+        named_directory = os.stat(self._directory_path, follow_symlinks=False)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or opened.st_uid != os.geteuid()
+                or (opened.st_dev, opened.st_ino) != (entry.st_dev, entry.st_ino)
+                or (directory.st_dev, directory.st_ino)
+                != (named_directory.st_dev, named_directory.st_ino)):
+            raise ConfigLockError("Configuration lock identity is unsafe or changed; review lock storage.")
+        return opened
+
+    def _release_lock(self):
+        descriptor, directory = self._lock_descriptor, self._directory_descriptor
+        acquired = self._lock_acquired
+        self._lock_descriptor = self._directory_descriptor = None
+        self._lock_acquired = False
+        try:
+            try:
+                if descriptor is not None:
+                    try:
+                        if acquired:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    finally:
+                        os.close(descriptor)
+            finally:
+                if directory is not None:
+                    os.close(directory)
+        except OSError:
+            raise ConfigLockError("Configuration lock resources could not be released.") from None
 
     def __enter__(self):
+        if self._lock_descriptor is not None or self._directory_descriptor is not None:
+            raise ConfigLockError("Configuration transaction is already open.")
         if self.lock_timeout < 0:
             raise ValueError("lock_timeout must not be negative")
-        try:
-            descriptor = os.open(
-                self.lock_path,
-                os.O_RDWR | os.O_CREAT,
-                FILE_MODE,
-            )
-            os.fchmod(descriptor, FILE_MODE)
-        except OSError as exc:
-            raise ConfigLockError(
-                "The configuration persistence lock could not be opened."
-            ) from exc
-
+        inspect_active(self.config_path, absent=True)
         deadline = time.monotonic() + self.lock_timeout
-        while True:
+        try:
+            self._directory_descriptor = os.open(
+                self._directory_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+            inspect_active(self.config_path, directory=self._directory_descriptor, absent=True)
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._lock_descriptor = descriptor
-                return self
-            except BlockingIOError as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    os.close(descriptor)
-                    raise ConfigLockTimeoutError(
-                        "Timed out waiting for the configuration persistence lock."
-                    ) from exc
-                time.sleep(min(0.05, remaining))
-            except OSError as exc:
-                os.close(descriptor)
+                inspected = os.stat(self.lock_path.name, dir_fd=self._directory_descriptor,
+                                    follow_symlinks=False)
+            except FileNotFoundError:
+                inspected = None
+            if inspected is not None and (
+                    not stat.S_ISREG(inspected.st_mode) or inspected.st_nlink != 1
+                    or inspected.st_uid != os.geteuid()):
+                raise ConfigLockError("Configuration lock entry is unsafe; review lock storage.")
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            if inspected is None:
+                flags |= os.O_CREAT | os.O_EXCL
+            try:
+                self._lock_descriptor = os.open(
+                    self.lock_path.name, flags, FILE_MODE, dir_fd=self._directory_descriptor,
+                )
+            except FileExistsError:
+                # Another cooperating first writer created the persistent lock.
+                if inspected is not None:
+                    raise
+                inspected = os.stat(self.lock_path.name, dir_fd=self._directory_descriptor,
+                                    follow_symlinks=False)
+                self._lock_descriptor = os.open(
+                    self.lock_path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=self._directory_descriptor,
+                )
+            opened = self._verify_lock_file()
+            if inspected is not None and (inspected.st_dev, inspected.st_ino) != (
+                    opened.st_dev, opened.st_ino):
+                raise ConfigLockError("Configuration lock changed while opening; retry after reviewing storage.")
+            while True:
+                self._verify_lock_file()
+                try:
+                    fcntl.flock(self._lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._lock_acquired = True
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ConfigLockTimeoutError(
+                            "Timed out waiting for the configuration persistence lock."
+                        ) from None
+                    time.sleep(min(0.05, remaining))
+            opened = self._verify_lock_file()
+            if stat.S_IMODE(opened.st_mode) != FILE_MODE:
+                os.fchmod(self._lock_descriptor, FILE_MODE)
+            self.verify_lock()
+            return self
+        except BaseException as exc:
+            # Close both descriptors on validation, timeout and interruption.
+            try:
+                self._release_lock()
+            except ConfigLockError:
+                pass  # Preserve the original failure after attempting all closes.
+            if isinstance(exc, OSError):
                 raise ConfigLockError(
-                    "The configuration persistence lock could not be acquired."
-                ) from exc
+                    "Configuration lock could not be safely acquired; review lock storage."
+                ) from None
+            raise
+
+    def verify_lock(self):
+        """Check held lock identity before a protected operation.
+
+        The configured directory and its ancestors are trusted. These checks
+        detect identity loss; they cannot exclude an actor allowed to replace
+        directory entries arbitrarily. No directory ownership policy is added.
+        """
+        if not self._lock_acquired:
+            raise ConfigLockError("Configuration transaction lock is not held.")
+        try:
+            if stat.S_IMODE(self._verify_lock_file().st_mode) != FILE_MODE:
+                raise ConfigLockError("Configuration lock permissions changed; review lock storage.")
+        except (OSError, ConfigLockError):
+            try:
+                self._release_lock()
+            except ConfigLockError:
+                pass
+            raise ConfigLockError(
+                "Configuration lock identity or permissions changed; review lock storage."
+            ) from None
 
     def __exit__(self, exc_type, exc_value, traceback):
-        if self._lock_descriptor is not None:
-            try:
-                fcntl.flock(self._lock_descriptor, fcntl.LOCK_UN)
-            finally:
-                os.close(self._lock_descriptor)
-                self._lock_descriptor = None
+        try:
+            if exc_type is None:
+                self.verify_lock()
+        finally:
+            self._release_lock()
 
     def read_text(self):
         """Read the active configuration while retaining the transaction lock."""
 
-        if self._lock_descriptor is None:
-            raise ConfigLockError("Configuration transaction lock is not held.")
+        self.verify_lock()
         try:
-            return self.config_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
+            content, self._active_identity = read_active_text(
+                self.config_path, directory=self._directory_descriptor, with_identity=True,
+            )
+            self.verify_lock()
+            return content
+        except (OSError, UnicodeError, ActiveFileError) as exc:
             raise ConfigReadError(
                 "The active configuration could not be read."
             ) from exc
@@ -252,51 +437,64 @@ class ConfigPersistenceTransaction:
         self,
         config,
         *,
-        create_backup=True,
-        backup_limit=10,
         rendered_content=None,
     ):
         """Serialize and atomically replace the target while holding this lock."""
 
-        if self._lock_descriptor is None:
-            raise ConfigLockError("Configuration transaction lock is not held.")
+        self.verify_lock()
 
         content = _serialize_config(config, rendered_content)
-        backup_path = None
-        if create_backup and self.config_path.exists():
-            backup_path = _create_backup(self.config_path)
-            try:
-                prune_config_backups(self.config_path, max(backup_limit, 0))
-            except OSError as exc:
-                raise ConfigBackupError(
-                    "Expired configuration backups could not be pruned."
-                ) from exc
-            if not backup_path.exists():
-                backup_path = None
-
-        temporary_path = _write_temporary_file(self.config_path, content)
+        self.verify_lock()
+        directory = os.dup(self._directory_descriptor)
         try:
-            os.replace(temporary_path, self.config_path)
-        except OSError as exc:
+            before = inspect_active(self.config_path, directory=directory, absent=True)
+            if self._active_identity is not None and (
+                    before is None or (before.st_dev, before.st_ino) != self._active_identity):
+                raise ActiveFileError("Active file changed after transaction read.")
+            temporary_path, temporary_identity = _write_temporary_file(self.config_path, content, directory)
             try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise ConfigWriteError(
-                "The active configuration could not be atomically replaced."
-            ) from exc
+                self.verify_lock()
+                current = inspect_active(self.config_path, directory=directory, absent=True)
+                if (None if before is None else (before.st_dev, before.st_ino)) != (
+                        None if current is None else (current.st_dev, current.st_ino)):
+                    raise ActiveFileError("Active file identity changed before replacement.")
+                with active_descriptor(temporary_path, directory=directory) as temporary_fd:
+                    opened = os.fstat(temporary_fd)
+                    if (opened.st_dev, opened.st_ino) != (temporary_identity.st_dev, temporary_identity.st_ino):
+                        raise ActiveFileError("Temporary configuration identity changed.")
+                    if stat.S_IMODE(opened.st_mode) != FILE_MODE:
+                        raise ActiveFileError('Temporary configuration permissions changed.')
+                os.replace(temporary_path.name, self.config_path.name,
+                           src_dir_fd=directory, dst_dir_fd=directory)
+            except (OSError, ConfigLockError, ActiveFileError) as exc:
+                try:
+                    entry = os.stat(temporary_path.name, dir_fd=directory, follow_symlinks=False)
+                    if (entry.st_dev, entry.st_ino) == (temporary_identity.st_dev, temporary_identity.st_ino):
+                        os.unlink(temporary_path.name, dir_fd=directory)
+                except OSError:
+                    pass
+                if isinstance(exc, ConfigLockError):
+                    raise
+                raise ConfigWriteError(
+                    "The active configuration could not be atomically replaced."
+                ) from exc
 
-        _fsync_directory(self.config_path.parent)
+            installed = inspect_active(self.config_path, directory=directory)
+            if (installed.st_dev, installed.st_ino) != (temporary_identity.st_dev, temporary_identity.st_ino):
+                raise ActiveFileError('Active file identity changed after replacement.')
+            self._active_identity = (installed.st_dev, installed.st_ino)
+            _fsync_directory(directory)
+            self.verify_lock()
 
-        return ConfigPersistenceResult(self.config_path, backup_path)
+            return ConfigPersistenceResult(self.config_path)
+        finally:
+            os.close(directory)
 
 
 def persist_config(
     config,
     config_path,
     *,
-    create_backup=True,
-    backup_limit=10,
     lock_timeout=DEFAULT_LOCK_TIMEOUT_SECONDS,
     rendered_content=None,
 ):
@@ -305,7 +503,5 @@ def persist_config(
     with ConfigPersistenceTransaction(config_path, lock_timeout) as transaction:
         return transaction.write(
             config,
-            create_backup=create_backup,
-            backup_limit=backup_limit,
             rendered_content=rendered_content,
         )

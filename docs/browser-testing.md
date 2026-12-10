@@ -63,7 +63,7 @@ missing libraries, inspect the exact missing packages before installing them;
 
 ## Settings save toast follow-up
 
-The real Settings POST persists configuration, creates a backup, records an event,
+The real Settings POST atomically persists configuration, records an event,
 and reloads runtime config even for an unchanged save. A live automated toast test
 is therefore deferred. On a disposable WAMF instance with nonsecret fixture config,
 navigate to Settings, save unchanged values without restart, verify the polite

@@ -15,11 +15,11 @@ from app.config_migration import (
     ConfigVersionError,
 )
 from app.config_persistence import (
-    ConfigBackupError,
     ConfigLockTimeoutError,
     ConfigPersistenceTransaction,
     ConfigWriteError,
 )
+from app.config_recovery import ConfigRecoveryError
 from app.config_secrets import get_secrets_path
 
 
@@ -58,7 +58,7 @@ def test_missing_default_config_is_copied(tmp_path, monkeypatch, capsys):
     bootstrap.bootstrap_config()
     assert path.read_text() == example.read_text()
     assert path.stat().st_mode & 0o777 == 0o600
-    assert config_editor.get_config_backup_paths(path) == []
+    assert list(path.parent.glob(path.name + ".*.bak")) == []
     assert 'Review external settings' in capsys.readouterr().out
 
 
@@ -277,7 +277,7 @@ def test_native_preflight_returns_setup_issues(config_path, capsys):
     assert capsys.readouterr().out == ''
 
 
-def test_startup_migrates_legacy_config_with_exact_backup_and_is_idempotent(
+def test_startup_migrates_legacy_config_with_exact_recovery_and_is_idempotent(
     config_path,
     monkeypatch,
 ):
@@ -289,16 +289,17 @@ def test_startup_migrates_legacy_config_with_exact_backup_and_is_idempotent(
 
     migrated = bootstrap.bootstrap_config()
 
-    backups = config_editor.get_config_backup_paths(config_path)
+    backups = list(config_path.parent.glob(config_path.name + ".*.bak"))
     assert migrated['config_version'] == CURRENT_CONFIG_VERSION
     assert migrated['mqtt']['host'] == 'localhost'
     assert migrated['mqtt']['topic_prefix'] == 'frigate'
     assert 'mqtt_server' not in migrated['frigate']
     assert 'main_topic' not in migrated['frigate']
-    assert len(backups) == 1
-    assert Path(backups[0]).read_text() == original
+    assert backups == []
+    point, = (config_path.parent / "recovery").glob("migration-*")
+    assert (point / "config.yml").read_text() == original
     assert config_path.stat().st_mode & 0o777 == 0o600
-    assert Path(backups[0]).stat().st_mode & 0o777 == 0o600
+    assert (point / "config.yml").stat().st_mode & 0o777 == 0o600
 
     active_after_first_start = config_path.read_bytes()
     backups_after_first_start = list(backups)
@@ -313,7 +314,7 @@ def test_startup_migrates_legacy_config_with_exact_backup_and_is_idempotent(
     assert bootstrap.bootstrap_config() == migrated
     assert writes == []
     assert config_path.read_bytes() == active_after_first_start
-    assert config_editor.get_config_backup_paths(config_path) == backups_after_first_start
+    assert list(config_path.parent.glob(config_path.name + ".*.bak")) == backups_after_first_start
 
 
 def test_valid_but_incomplete_legacy_config_migrates(config_path):
@@ -335,7 +336,7 @@ def test_structurally_invalid_migration_is_not_activated(config_path):
         bootstrap.bootstrap_config()
 
     assert config_path.read_text() == original
-    assert config_editor.get_config_backup_paths(config_path) == []
+    assert list(config_path.parent.glob(config_path.name + ".*.bak")) == []
 
 
 def test_future_version_is_not_rewritten_on_startup(config_path):
@@ -346,18 +347,18 @@ def test_future_version_is_not_rewritten_on_startup(config_path):
         bootstrap.bootstrap_config()
 
     assert config_path.read_text() == original
-    assert config_editor.get_config_backup_paths(config_path) == []
+    assert list(config_path.parent.glob(config_path.name + ".*.bak")) == []
 
 
-def test_migration_backup_failure_leaves_legacy_active(config_path, monkeypatch):
+def test_migration_recovery_failure_leaves_legacy_active(config_path, monkeypatch):
     original = yaml.safe_dump(legacy_configured(), sort_keys=False)
     config_path.write_text(original)
 
-    def fail_backup(_path):
-        raise ConfigBackupError('controlled backup failure')
+    def fail_recovery(*args, **kwargs):
+        raise ConfigRecoveryError('controlled recovery failure')
 
-    monkeypatch.setattr('app.config_persistence._create_backup', fail_backup)
-    with pytest.raises(ConfigBackupError):
+    monkeypatch.setattr(bootstrap, 'capture_migration_recovery', fail_recovery)
+    with pytest.raises(ConfigRecoveryError):
         bootstrap.bootstrap_config()
 
     assert config_path.read_text() == original
@@ -370,7 +371,7 @@ def test_migration_replacement_failure_leaves_legacy_active(
     original = yaml.safe_dump(legacy_configured(), sort_keys=False)
     config_path.write_text(original)
 
-    def fail_replace(_source, _target):
+    def fail_replace(_source, _target, **kwargs):
         raise OSError('controlled replacement failure')
 
     monkeypatch.setattr('app.config_persistence.os.replace', fail_replace)

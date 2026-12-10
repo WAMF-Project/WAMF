@@ -233,12 +233,41 @@ config/config.yml
 ```
 
 Authentication material is stored separately in `config/secrets.yml` (schema
-`secrets_version: 1`). Both active YAML files, their locks, and their backups
-are owner-only (0600). On the first upgraded startup, WAMF durably writes
-extracted credentials to `secrets.yml` before removing them from `config.yml`.
-The config backup created by that migration may still contain the formerly
-embedded credentials; it remains 0600 rollback material and ages out through
-the normal backup-retention policy.
+`secrets_version: 1`). Active YAML files and their locks are owner-only (0600).
+Ordinary Settings and model-selection saves use validated, locked atomic writes
+without configuration history. Password and API-token changes likewise create no
+secrets history. Identical saves still use the normal persistence path.
+
+Before a qualifying persisted migration, WAMF captures exact original config and
+secrets bytes (or records secrets absence) in a protected
+`config/recovery/migration-<identifier>/` directory. These recovery points may
+contain credentials. Directories are 0700 and files are 0600; points remain until
+explicitly removed by the administrator. Required capture failures abort migration.
+There is no automatic restoration or restoration interface. Existing historical
+configuration and secrets backups are preserved and are no longer pruned by saves.
+WAMF recognises historical `.backup`, `.bak`, and supported timestamped `.bak`
+names beside both active YAML files, and attempts to restrict their permissions
+to `0600` without reading or rewriting their contents. Unsafe or unprotectable
+entries produce actionable startup warnings and are left untouched; investigate
+those warnings. Historical files may contain retired credentials. Permission
+hardening does not undo any earlier exposure. Administrators may explicitly
+remove obsolete historical files after confirming they are no longer needed.
+Migration recovery points are separate and are not automatically pruned.
+
+The obsolete `retention.config_backups_max_files` field is accepted in historical
+YAML and removed by configuration migration without changing the schema version.
+Older Settings form submissions containing `config_backups_max_files` are accepted
+and ignored; the field is no longer displayed or used. It is not a media or database
+retention setting. New clients should omit it; this submission compatibility can be
+retired only with a separately reviewed API change.
+
+Back up configuration, secrets and the relevant deployment settings before upgrades
+or risky edits. Broader backup and disaster recovery remain administrator-managed;
+local migration points do not protect against loss of the configuration volume.
+Restoring historical credentials can reactivate retired signing keys, passwords or
+API tokens. Review configuration/secrets together and preserve the intended
+`WAMF_SECRET_KEY` override when planning manual recovery. Database Backup & Restore
+is a separate database-only feature and does not restore these files.
 
 Automatic retention scheduling is optional and disabled by default. WAMF
 supports one daily local wall-clock time in an explicit IANA timezone:
@@ -392,6 +421,22 @@ The native default port is 7767; existing configured ports are preserved. The
 config, bundled model, and taxonomy database resolve from the application
 location. `WHOSATMYFEEDER_CONFIG` can select another existing file (relative paths
 are relative to the caller's working directory); a missing override is an error.
+Parent-directory aliases and symbolic links remain supported. The final active
+configuration and `secrets.yml` entries must be regular, single-link files owned
+by the WAMF runtime user; final symbolic links, including dangling links, are
+rejected. This tightens earlier pathname-resolution behavior. Before upgrading an
+installation using a final configuration symlink, explicitly set
+`WHOSATMYFEEDER_CONFIG` to its fully resolved regular target path and review the
+adjacent secrets, locks, historical backups and recovery directory. Independently
+symlinked secrets need administrator attention: arrange a regular, appropriately
+owned `secrets.yml` in that authoritative directory. WAMF will not automatically
+copy, unlink or replace unsafe links. Existing installations outside the documented
+examples may need this adjustment. Configuration directories and their ancestors
+remain trusted; do not allow untrusted users to replace their entries.
+Ordinary writes fsync file contents and replace atomically; directory fsync is
+best effort and logs a warning on failure. Configuration and secrets remain
+separate commits. Use storage supporting the existing interprocess `flock`
+semantics; network-mounted filesystems require deployment-specific validation.
 `WAMF_SECRET_KEY`, when set to a valid value, continues to override the configured
 session secret. The supervisor initializes and migrates the configured SQLite
 database before starting services; incompatible/newer schemas or migration

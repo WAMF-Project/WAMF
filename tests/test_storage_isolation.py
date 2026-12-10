@@ -1,6 +1,7 @@
 """Shared startup must never use deployment writable storage."""
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,33 @@ from tests.storage_sandbox import shared_flask_application, writable_storage
 
 def assert_contained(root, path):
     assert Path(path).resolve().is_relative_to(Path(root).resolve())
+
+
+def replacement_path(path, directory):
+    """Resolve the actual operand without treating dir-fd names as cwd-relative."""
+    path = Path(path)
+    if path.is_absolute() or directory is None:
+        return path.resolve()
+    opened = os.fstat(directory)
+    assert stat.S_ISDIR(opened.st_mode), 'Replacement descriptor must name a directory'
+    parent = Path(os.readlink(f'/proc/self/fd/{directory}')).resolve(strict=True)
+    named = parent.stat()
+    assert (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
+    return (parent / path).resolve()
+
+
+def contained_replace(root, original, observed, source, destination, *,
+                      src_dir_fd=None, dst_dir_fd=None):
+    source_path = replacement_path(source, src_dir_fd)
+    destination_path = replacement_path(destination, dst_dir_fd)
+    assert_contained(root, source_path)
+    assert_contained(root, destination_path)
+    assert source_path.is_file()
+    actual = os.stat(source, dir_fd=src_dir_fd)
+    inspected = source_path.stat()
+    assert (actual.st_dev, actual.st_ino) == (inspected.st_dev, inspected.st_ino)
+    observed.append((source_path, destination_path, src_dir_fd, dst_dir_fd))
+    return original(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
 
 def test_shared_fixture_paths_are_contained(flask_client, tmp_dbs, shared_storage_sandbox,
@@ -141,12 +169,9 @@ def test_persistence_temporary_files_and_locks_are_contained(tmp_path, monkeypat
     observed = []
     original_replace = os.replace
 
-    def replace(source, destination):
-        assert_contained(tmp_path, source)
-        assert_contained(tmp_path, destination)
-        assert Path(source).is_file()
-        observed.append(Path(source))
-        return original_replace(source, destination)
+    def replace(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+        return contained_replace(tmp_path, original_replace, observed, source, destination,
+                                 src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     monkeypatch.setattr(config_persistence.os, 'replace', replace)
     for name in ('config.yml', 'secrets.yml'):
@@ -155,10 +180,101 @@ def test_persistence_temporary_files_and_locks_are_contained(tmp_path, monkeypat
         with config_persistence.ConfigPersistenceTransaction(path) as transaction:
             assert_contained(tmp_path, transaction.lock_path)
             result = transaction.write({'value': 'updated'})
-            assert_contained(tmp_path, result.backup_path)
+            assert_contained(tmp_path, result.config_path)
         assert Path(f'{path}.lock').is_file()
+        assert path.read_text() == 'value: updated\n'
     assert len(observed) == 2
-    assert all(not path.exists() for path in observed)
+    assert {destination.name for _, destination, _, _ in observed} == {'config.yml', 'secrets.yml'}
+    assert all(src_fd is not None and dst_fd is not None for _, _, src_fd, dst_fd in observed)
+    assert all(not source.exists() for source, _, _, _ in observed)
+
+
+@pytest.mark.parametrize('operand', ['source', 'destination'])
+@pytest.mark.parametrize('escape', ['descriptor', 'traversal', 'symlink'])
+def test_descriptor_replace_rejects_outside_operands(tmp_path, operand, escape):
+    root, outside = tmp_path / 'root', tmp_path / 'outside'
+    root.mkdir()
+    outside.mkdir()
+    (root / 'source').write_text('inside synthetic')
+    (outside / 'source').write_text('outside synthetic')
+    (outside / 'destination').write_text('outside original')
+    source, destination = 'source', 'destination'
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    outside_fd = os.open(outside, os.O_RDONLY | os.O_DIRECTORY)
+    observed = []
+
+    def unexpected_replace(*args, **kwargs):
+        pytest.fail('An outside operation must not reach the real replacement')
+
+    try:
+        source_fd = destination_fd = root_fd
+        if escape == 'descriptor':
+            if operand == 'source':
+                source_fd = outside_fd
+            else:
+                destination_fd = outside_fd
+        else:
+            (root / 'alias').symlink_to(outside, target_is_directory=True)
+            prefix = '../outside' if escape == 'traversal' else 'alias'
+            if operand == 'source':
+                source = f'{prefix}/source'
+            else:
+                destination = f'{prefix}/destination'
+        with pytest.raises(AssertionError):
+            contained_replace(root, unexpected_replace, observed, source, destination,
+                              src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+        assert observed == []
+        assert (root / 'source').read_text() == 'inside synthetic'
+        assert (outside / 'source').read_text() == 'outside synthetic'
+        assert (outside / 'destination').read_text() == 'outside original'
+        assert not (root / 'destination').exists()
+    finally:
+        os.close(outside_fd)
+        os.close(root_fd)
+
+
+def test_descriptor_replace_preserves_arguments_and_failure(tmp_path):
+    (tmp_path / 'source').write_text('synthetic')
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    observed, calls = [], []
+
+    def fail(source, destination, **kwargs):
+        calls.append((source, destination, kwargs))
+        raise OSError('synthetic replacement failure')
+
+    try:
+        with pytest.raises(OSError, match='synthetic replacement failure'):
+            contained_replace(tmp_path, fail, observed, 'source', 'destination',
+                              src_dir_fd=directory, dst_dir_fd=directory)
+        assert calls == [('source', 'destination', {'src_dir_fd': directory, 'dst_dir_fd': directory})]
+        assert observed == [(tmp_path / 'source', tmp_path / 'destination', directory, directory)]
+        assert (tmp_path / 'source').read_text() == 'synthetic'
+        assert not (tmp_path / 'destination').exists()
+    finally:
+        os.close(directory)
+
+
+def test_descriptor_replace_rejects_unknown_directory_identity(tmp_path, monkeypatch):
+    root, outside = tmp_path / 'root', tmp_path / 'outside'
+    root.mkdir()
+    outside.mkdir()
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, 'readlink', lambda path: str(outside))
+        with pytest.raises(AssertionError):
+            replacement_path('source', directory)
+    finally:
+        os.close(directory)
+
+
+def test_descriptor_replace_accepts_original_absolute_convention(tmp_path):
+    source, destination = tmp_path / 'source', tmp_path / 'destination'
+    source.write_text('synthetic')
+    observed = []
+    contained_replace(tmp_path, os.replace, observed, source, destination)
+    assert observed == [(source, destination, None, None)]
+    assert not source.exists()
+    assert destination.read_text() == 'synthetic'
 
 
 @pytest.mark.parametrize('escape', ['traversal', 'symlink'])
