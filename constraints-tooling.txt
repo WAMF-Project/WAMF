@@ -1,0 +1,5 @@
+# Canonical pins for installation tooling and optional development linting.
+# Use --constraint and select pip or ruff separately; do not install this file
+# with --requirement. Application/test dependencies remain in requirements*.txt.
+pip==26.2.2
+ruff==0.17.3

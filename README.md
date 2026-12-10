@@ -363,21 +363,42 @@ Kingfisher. Python 3.11 is retained temporarily as a compatibility fallback
 during development. Docker and CI currently still use Python 3.11.
 
 ```bash
-
-python3.12 -m venv .venv
-
-source .venv/bin/activate
-
-pip install -r requirements.txt
-
+python3.12 -m venv .venv &&
+  sh scripts/bootstrap-pip.sh .venv/bin/python &&
+  .venv/bin/python -m pip install -r requirements.txt
 ```
+
+Run these commands from the repository root. The chained commands stop before
+application dependency installation if venv creation, pip upgrade or exact
+version verification fails. After success, activate with `source .venv/bin/activate`.
+
+`constraints-tooling.txt` is the canonical source of the pip and optional Ruff
+versions. It is a constraints file: select each tool separately, and do not
+install it with `-r`. The bootstrap script uses the selected interpreter to
+upgrade only pip, requires a binary wheel from HTTPS PyPI, disables the automatic
+version check and verifies the installed version against the constraints. It
+disables inherited pip configuration and index overrides for that step. Deployments
+requiring a different trusted package source must review that bootstrap procedure
+before use; do not disable TLS verification.
+
+The initial upgrade still executes the distribution-provided bootstrap pip.
+This approved procedure reduces exposure but does not eliminate it. Application
+dependencies are installed only after the audited pip version is verified.
+Continue applying distribution security updates. Creating a pip-free venv with
+`--without-pip` and provisioning it through an independently trusted updated
+installer remains an alternative; pip supports targeting such environments with
+[`--python`](https://pip.pypa.io/en/stable/topics/python-option/).
 
 `requirements.txt` is the fully pinned runtime manifest. For Python tests and
 development, also install the canonical developer manifest in the same venv:
 
 ```bash
-python -m pip install -r requirements-dev.txt
+sh scripts/bootstrap-pip.sh .venv/bin/python &&
+  .venv/bin/python -m pip install -r requirements-dev.txt
 ```
+
+Use the same bootstrap-first sequence before dependency installation when
+upgrading an existing native installation, substituting its venv interpreter.
 
 Bird-Lab development uses the existing Python 3.12 `.venv312`; run its tests with
 `.venv312/bin/python -m pytest tests/ -v` without rebuilding that environment.
@@ -385,6 +406,31 @@ Dependency pins reflect the validated runtime
 closure; update them only as part of a separately validated dependency change.
 Playwright/browser QA remains npm-based;
 see [Browser QA](docs/browser-testing.md).
+
+Ruff is optional and can be installed independently of WAMF and its test
+dependencies in a separate tooling environment:
+
+```bash
+tooling_venv="$HOME/.local/share/wamf-tooling"
+python3.12 -m venv "$tooling_venv" &&
+  sh scripts/bootstrap-pip.sh "$tooling_venv/bin/python" &&
+  "$tooling_venv/bin/python" -m pip --disable-pip-version-check install \
+    --index-url https://pypi.org/simple --only-binary=:all: --no-deps \
+    --constraint constraints-tooling.txt ruff
+make lint RUFF="$tooling_venv/bin/ruff"
+```
+
+The Ruff install command selects only Ruff, without installing pip or
+application dependencies. `make lint` defaults to `ruff` on PATH, accepts an
+explicit `RUFF` executable path and rejects versions that differ from the
+canonical constraint. It performs non-mutating checks without a cache or fixes;
+lint findings cause failure. Existing findings remain a separate cleanup task,
+and lint is not part of `make check` or a mandatory CI gate. On Bird-Lab, the
+separately maintained tool can be selected with
+`make lint RUFF="$HOME/tools/security-audit-venv/bin/ruff"`.
+
+Repository secret scanning uses a separate, checksum-verified Gitleaks executable.
+See [Secret scanning](docs/secret-scanning.md) for local setup, scan scopes and CI coverage.
 
 Run the native application:
 

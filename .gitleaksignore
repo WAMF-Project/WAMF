@@ -1,0 +1,9 @@
+# Exact immutable historical false positives; see docs/secret-scanning.md.
+# Monaco compiler/member expressions, verified against the official npm package.
+# Each fingerprint binds commit, path, rule and line; merge-parent diffs included.
+1545a2ab0d33a394d4cf40195a473625d5dde00d:static/vendor/monaco-editor/0.52.2/min/vs/editor/editor.main.js:generic-api-key:631
+1545a2ab0d33a394d4cf40195a473625d5dde00d:static/vendor/monaco-editor/0.52.2/min/vs/language/typescript/tsWorker.js:generic-api-key:320
+6cbe6d1e9824e88068070f2b497c239042be8c30:static/vendor/monaco-editor/0.52.2/min/vs/editor/editor.main.js:generic-api-key:631
+6cbe6d1e9824e88068070f2b497c239042be8c30:static/vendor/monaco-editor/0.52.2/min/vs/language/typescript/tsWorker.js:generic-api-key:320
+e218ed35bd954cb34cf2edb612e65cf188717f83:static/vendor/monaco-editor/0.52.2/min/vs/editor/editor.main.js:generic-api-key:631
+e218ed35bd954cb34cf2edb612e65cf188717f83:static/vendor/monaco-editor/0.52.2/min/vs/language/typescript/tsWorker.js:generic-api-key:320

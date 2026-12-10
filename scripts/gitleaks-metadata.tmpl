@@ -1,0 +1,2 @@
+{{ range . }}rule={{ printf "%q" .RuleID }} file={{ printf "%q" .File }} line={{ .StartLine }} commit={{ printf "%q" .Commit }} fingerprint={{ printf "%q" .Fingerprint }}
+{{ end }}

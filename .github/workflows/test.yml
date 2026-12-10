@@ -30,7 +30,9 @@ jobs:
             requirements-dev.txt
 
       - name: Install test dependencies
-        run: pip install -r requirements-dev.txt
+        run: |
+          sh scripts/bootstrap-pip.sh python &&
+            python -m pip install -r requirements-dev.txt
 
       - name: Run tests with coverage
         run: |
