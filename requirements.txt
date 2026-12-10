@@ -21,7 +21,7 @@ attrs==26.1.0
 backports.strenum==1.2.8
 cffi==2.1.1
 blinker==1.9.0
-certifi==2026.10.18
+certifi==2026.10.23
 charset-normalizer==3.5.1
 click==8.5.0
 flatbuffers==25.12.19
