@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,13 +33,26 @@ def test_startup_selects_only_required_workers(config, targets, monkeypatch, cap
     monkeypatch.setattr(speciesid, 'config', config)
     child = MagicMock()
     child.is_alive.return_value = False
-    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.multiprocessing.Process', return_value=child) as process:
+    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', return_value=child) as process:
         speciesid.main()
     assert [call.kwargs['target'].__name__ for call in process.call_args_list] == targets
     assert child.start.call_count == len(targets)
     if len(targets) == 1:
         assert 'setup/configuration required' in caplog.text
         assert 'MQTT/classification worker is disabled' in caplog.text
+
+
+@pytest.mark.usefixtures('standalone_startup_storage')
+def test_web_initialization_failure_is_reported_and_stops_supervisor(monkeypatch, caplog):
+    import speciesid
+    monkeypatch.setattr(speciesid, 'config', {})
+    child = MagicMock(pid=123, exitcode=1)
+    child.is_alive.return_value = False
+    with (patch('speciesid.load_config'), patch('speciesid.ensure_schema'),
+          patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', return_value=child)):
+        assert speciesid.main() == 1
+    assert 'Web worker exited unexpectedly (code=1)' in caplog.text
+    child.join.assert_called_once_with(timeout=10)
 
 
 @pytest.mark.parametrize('config,expected', [({}, 'setup_required'), (configured(), 'degraded')])
@@ -91,85 +105,7 @@ def test_placeholder_webui_host_is_incomplete_not_malformed():
 # Run the real native entry point and real Flask routes in an isolated checkout.
 # Only ML dependencies, socket serving, and the process-stopping restart hook are
 # replaced. Flask still starts in its real child process; no broker is contacted.
-CLI_RUNNER = r'''
-import builtins
-import os
-import runpy
-import sys
-from unittest.mock import MagicMock, patch
-
-from flask import Flask
-passwords = []
-original_print = builtins.print
-
-def capture_password(*args, **kwargs):
-    if args and str(args[0]).startswith('WAMF temporary admin password: '):
-        passwords.append(str(args[0]).splitlines()[0].split(': ', 1)[1])
-    original_print(*args, **kwargs)
-builtins.print = capture_password
-
-def serve_admin(self, **kwargs):
-    assert kwargs['port'] == 7767
-    import webui
-    from app import bootstrap, health
-    from app.config_editor import get_config_path
-    from app.config_migration import CURRENT_CONFIG_VERSION, LEGACY_MQTT_LEAVES
-    import yaml
-    from pathlib import Path
-    # This flag is set by the real run_webui before Flask.run.
-    assert health._detection_worker_enabled is False
-    password = passwords[0] if passwords else os.environ['TEST_ADMIN_PASSWORD']
-    self.config['TESTING'] = True
-    with self.test_client() as client:
-        assert client.get('/login').status_code == 200
-        response = client.post('/login', data={'password': password})
-        assert response.status_code == 302
-        with client.session_transaction() as session:
-            assert session['admin_authenticated']
-            csrf = session['csrf_token']
-        for route in ('/admin', '/admin/config'):
-            response = client.get(route)
-            assert response.status_code == 200, response.data
-            assert b'Setup / configuration required' in response.data
-            assert b'Offline' not in response.data
-        status = health.get_system_health()
-        assert status['overall_state'] == 'setup_required'
-        assert status['frigate_online'] is None
-        assert status['mqtt_online'] is None
-        config = yaml.safe_load(Path(get_config_path()).read_text())
-        assert config['config_version'] == CURRENT_CONFIG_VERSION
-        assert isinstance(config['mqtt'], dict)
-        assert not {key for key, _ in LEGACY_MQTT_LEAVES}.intersection(config['frigate'])
-        if os.environ.get('TEST_APPLY_CONFIG'):
-            original_admin = dict(config['admin'])
-            config['frigate'].update(frigate_url='http://frigate', camera=['birdcam'])
-            config['mqtt']['host'] = 'mqtt'
-            config.pop('admin')
-            content = yaml.safe_dump(config)
-            response = client.post('/admin/config/save', json={'config_content': content}, headers={'X-CSRFToken': csrf})
-            assert response.json['success']
-            status = health.get_system_health()
-            assert status['restart_required'] is True
-            assert b'Configuration saved. Restart WAMF' in client.get('/admin/config').data
-            with patch('routes.admin.schedule_restart') as restart:
-                response = client.post('/admin/config/save-and-restart', json={'config_content': content}, headers={'X-CSRFToken': csrf})
-                assert response.json['success']
-                restart.assert_called_once()
-            saved = yaml.safe_load(Path(get_config_path()).read_text())
-            assert saved['admin'] == original_admin
-            assert bootstrap.preflight(saved) == []
-    original_print('SETUP_UI_VERIFIED', flush=True)
-Flask.run = serve_admin
-if os.environ.get('TEST_NORMAL_START'):
-    with patch('multiprocessing.Process') as process:
-        process.return_value.is_alive.return_value = False
-        runpy.run_path('speciesid.py', run_name='__main__')
-        assert [call.kwargs['target'].__name__ for call in process.call_args_list] == ['run_webui', 'run_mqtt_client']
-        assert process.return_value.start.call_count == 2
-    original_print('NORMAL_WORKERS_VERIFIED', flush=True)
-else:
-    runpy.run_path('speciesid.py', run_name='__main__')
-'''
+CLI_RUNNER = 'from lifecycle_fixture import launch\nif __name__ == "__main__":\n    launch(\'setup\')\n'
 
 
 def test_fresh_native_start_serves_admin_then_accepts_configuration(tmp_path):
@@ -178,6 +114,7 @@ def test_fresh_native_start_serves_admin_then_accepts_configuration(tmp_path):
     for directory in ('app', 'routes', 'templates', 'static', 'integrations'):
         shutil.copytree(bootstrap.REPO_ROOT / directory, root / directory, ignore=shutil.ignore_patterns('__pycache__'))
     (root / 'config').mkdir()
+    shutil.copy2(Path(__file__).with_name('lifecycle_children.py'), root / 'lifecycle_fixture.py')
     for name in ('speciesid.py', 'webui.py', 'wamf_paths.py', 'version.py', 'birdnames.db', 'config/config.yml.example'):
         shutil.copy2(bootstrap.REPO_ROOT / name, root / name)
     env = {key: value for key, value in os.environ.items() if key not in ('WHOSATMYFEEDER_CONFIG', 'WAMF_SECRET_KEY', 'PYTHONPATH')}

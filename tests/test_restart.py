@@ -20,7 +20,7 @@ def test_restart_joins_all_workers_before_exec_and_stop_overrides_restart(ordina
     children = [MagicMock(pid=101), MagicMock(pid=102)]
     for i, child in enumerate(children):
         child.terminate.side_effect = lambda i=i: events.append(('terminate', i))
-        child.join.side_effect = lambda i=i: events.append(('join', i))
+        child.join.side_effect = lambda timeout=None, i=i: events.append(('join', i))
     with (patch('app.process_control.reexec_application', side_effect=lambda: events.append(('exec',))) as reexec,
           WorkerSupervisor(MagicMock(side_effect=children)) as workers):
         workers.start(lambda: None)
@@ -72,19 +72,22 @@ def test_reexec_preserves_python_flags_arguments_and_environment(monkeypatch):
     assert os.environ['WHOSATMYFEEDER_CONFIG'] == '/opt/wamf/custom.yml'
 
 
-def test_restart_schedules_only_one_distinct_parent_signal(monkeypatch):
-    monkeypatch.setattr(process_control, '_supervisor_pid', os.getppid())
+def test_restart_schedules_only_one_private_channel_request(monkeypatch):
+    capability = MagicMock()
+    capability.available.return_value = True
+    monkeypatch.setattr(process_control, '_restart_capability', capability)
     monkeypatch.setattr(process_control, '_restart_scheduled', False)
     with patch('app.process_control.threading.Thread') as thread, patch('app.process_control.time.sleep'), patch('app.process_control.os.kill') as kill:
         process_control.schedule_restart()
         process_control.schedule_restart()
         thread.assert_called_once()
         thread.call_args.kwargs['target']()
-        kill.assert_called_once_with(os.getppid(), signal.SIGUSR1)
+        capability.request.assert_called_once()
+        kill.assert_not_called()
 
 
 def test_restart_never_signals_an_unrelated_launcher(monkeypatch):
-    monkeypatch.setattr(process_control, '_supervisor_pid', None)
+    monkeypatch.setattr(process_control, '_restart_capability', None)
     with patch('app.process_control.os.kill') as kill, pytest.raises(RuntimeError, match='native WAMF parent'):
         process_control.schedule_restart()
     kill.assert_not_called()
@@ -104,11 +107,11 @@ def test_watchdog_does_not_respawn_during_restart(monkeypatch):
         if timeout is not None:
             signal.getsignal(signal.SIGUSR1)(signal.SIGUSR1, None)
     mqtt.join.side_effect = request_restart
-    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.multiprocessing.Process', side_effect=[flask, mqtt]) as factory, patch('app.process_control.reexec_application') as reexec:
+    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', side_effect=[flask, mqtt]) as factory, patch('app.process_control.reexec_application') as reexec:
         speciesid.main()
     assert factory.call_count == 2
     flask.terminate.assert_called_once()
-    flask.join.assert_called_once()
+    flask.join.assert_called_once_with(timeout=10)
     reexec.assert_called_once()
 
 
@@ -137,98 +140,7 @@ def test_restart_status_has_instance_identifier_and_cannot_be_cached(flask_clien
     assert response.headers['Cache-Control'] == 'no-store'
 
 
-LIFECYCLE_RUNNER = r'''
-import json
-import os
-from pathlib import Path
-import runpy
-import sys
-import time
-from unittest.mock import MagicMock
-import yaml
-
-root = Path(os.environ['WAMF_TEST_REPO'])
-sys.path.insert(0, str(root))
-import wamf_paths
-# A fresh/re-executed interpreter does not inherit pytest's storage patches.
-wamf_paths.REPO_ROOT = Path(os.environ['WHOSATMYFEEDER_CONFIG']).parent
-log_path = Path(os.environ['LIFECYCLE_LOG'])
-def records():
-    return [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
-def record(kind, **values):
-    value = {'kind': kind, 'pid': os.getpid(), 'ppid': os.getppid(), 'generation': generation, **values}
-    fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, (json.dumps(value) + '\n').encode())
-    os.close(fd)
-previous = records()
-generation = sum(row['kind'] == 'parent' for row in previous)
-assert generation <= 1, 'Restart loop'
-# This assertion runs in the replacement parent, before it can spawn workers.
-for row in previous:
-    if row['kind'] == 'worker':
-        assert not Path('/proc/' + str(row['pid'])).exists(), 'Restart left an old worker alive or unreaped'
-record('parent', interpreter=sys.executable, argv=sys.orig_argv, config_path=os.environ['WHOSATMYFEEDER_CONFIG'], marker=os.environ['ENV_MARKER'])
-
-import paho.mqtt.client as mqtt
-class Client:
-    def __init__(self, *args, **kwargs): pass
-    def user_data_set(self, userdata): self._userdata = userdata
-    def connect(self, *args): pass
-    def disconnect(self): pass
-    def loop_forever(self):
-        record('worker', role='mqtt')
-        while True: time.sleep(1)
-mqtt.Client = Client
-from app.frigate_client import FrigateClient, FrigateReviewError
-def no_review_network(*args, **kwargs):
-    raise FrigateReviewError('connection_error')
-FrigateClient._review_request = no_review_network
-from app import health
-health.start_health_monitor = lambda **kwargs: None
-health.frigate_health_cache.get = lambda *args, **kwargs: {'online': True, 'degraded': False}
-health.probe_mqtt_connection = lambda *args, **kwargs: MagicMock(success=True)
-from flask import Flask
-
-def serve(self, **kwargs):
-    import webui
-    from app.process_control import INSTANCE_ID
-    record('worker', role='flask', instance_id=INSTANCE_ID)
-    if generation == 0 and not os.environ.get('INITIAL_SETUP'):
-        deadline = time.monotonic() + 10
-        while not any(row.get('role') == 'mqtt' for row in records()):
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
-    with self.test_client() as client:
-        response = client.get('/admin/config')
-        assert response.status_code == 200
-        if generation == 0:
-            config_path = Path(os.environ['WHOSATMYFEEDER_CONFIG'])
-            config = yaml.safe_load(config_path.read_text())
-            config['frigate']['camera'] = ['updated-camera']
-            config['mqtt']['host'] = 'mqtt'
-            content = yaml.safe_dump(config)
-            if os.environ['ADMIN_ACTION'] == 'restart':
-                # Save remains a save-only operation while the original worker runs.
-                saved = client.post('/admin/config/save', json={'config_content': content})
-                assert saved.json['restart_required']
-                assert sum(row['kind'] == 'parent' for row in records()) == 1
-                response = client.post('/admin/config/restart', json={})
-            else:
-                response = client.post('/admin/config/save-and-restart', json={'config_content': content})
-            assert response.json['success'], response.json
-            assert yaml.safe_load(config_path.read_text())['frigate']['camera'] == ['updated-camera']
-            record('accepted')
-        else:
-            assert webui.config['frigate']['camera'] == ['updated-camera']
-            assert not health.get_system_health()['setup_required']
-            assert b'Setup / configuration required' not in response.data
-            status = client.get('/admin/config/restart-status')
-            assert status.json['instance_id'] == INSTANCE_ID
-            record('ui-ready', instance_id=INSTANCE_ID)
-    while True: time.sleep(1)
-Flask.run = serve
-runpy.run_path(str(root / 'speciesid.py'), run_name='__main__')
-'''
+LIFECYCLE_RUNNER = 'import os, sys\nsys.path.insert(0, os.environ["WAMF_TEST_REPO"])\nfrom tests.lifecycle_children import launch\nif __name__ == "__main__":\n    launch(\'restart\')\n'
 
 
 @pytest.mark.parametrize('action,setup,absolute_invocation', [
@@ -236,7 +148,8 @@ runpy.run_path(str(root / 'speciesid.py'), run_name='__main__')
     ('save-and-restart', True, False),
     ('save-and-restart', False, True),
 ], ids=['foreground-restart', 'setup-save-and-restart', 'systemd-style-invocation'])
-def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, action, setup, absolute_invocation):
+@pytest.mark.parametrize('restart_count', [1, 3])
+def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, action, setup, absolute_invocation, restart_count):
     import json
     root = Path(__file__).resolve().parent.parent
     config_path = tmp_path / 'config.yml'
@@ -252,7 +165,7 @@ def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, act
     runner.write_text(LIFECYCLE_RUNNER)
     log_path = tmp_path / 'lifecycle.jsonl'
     env = dict(os.environ, WAMF_TEST_REPO=str(root), WHOSATMYFEEDER_CONFIG=str(config_path),
-               LIFECYCLE_LOG=str(log_path), ENV_MARKER='preserve-me', ADMIN_ACTION=action)
+               LIFECYCLE_LOG=str(log_path), ENV_MARKER='preserve-me', ADMIN_ACTION=action, RESTART_COUNT=str(restart_count))
     env.pop('INITIAL_SETUP', None)
     if setup:
         env['INITIAL_SETUP'] = '1'
@@ -262,10 +175,10 @@ def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, act
     def rows():
         return [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
     try:
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             events = rows()
-            if any(row['kind'] == 'ui-ready' for row in events) and any(row.get('role') == 'mqtt' and row['generation'] == 1 for row in events):
+            if any(row['kind'] == 'ui-ready' for row in events) and any(row.get('role') == 'mqtt' and row['generation'] == restart_count for row in events):
                 break
             if process.poll() is not None:
                 _, stderr = process.communicate()
@@ -277,26 +190,32 @@ def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, act
         time.sleep(1.2)
         events = rows()
         parents = [row for row in events if row['kind'] == 'parent']
-        assert len(parents) == 2
+        assert len(parents) == restart_count + 1
         assert all(row['pid'] == process.pid for row in parents)
         assert parents[0]['interpreter'] == parents[1]['interpreter'] == sys.executable
         assert parents[0]['argv'] == parents[1]['argv'] == invocation
         assert all(row['marker'] == 'preserve-me' and row['config_path'] == str(config_path) for row in parents)
         assert process.poll() is None, 'A service manager would have seen its main process exit'
         worker_rows = [row for row in events if row['kind'] == 'worker']
-        assert len(worker_rows) == (3 if setup else 4)
+        assert len(worker_rows) == (1 if setup else 2) + 2 * restart_count
         assert all(row['ppid'] == process.pid for row in worker_rows)
         instances = [row['instance_id'] for row in worker_rows if row['role'] == 'flask']
-        assert len(set(instances)) == 2
+        assert len(set(instances)) == restart_count + 1
         for row in worker_rows:
-            assert Path(f"/proc/{row['pid']}").exists() is (row['generation'] == 1)
+            assert Path(f"/proc/{row['pid']}").exists() is (row['generation'] == restart_count)
         process.send_signal(signal.SIGTERM)
         _, stderr = process.communicate(timeout=10)
         assert process.returncode == 0, stderr
-        assert stderr.count('re-executing WAMF') == 1
+        assert stderr.count('re-executing WAMF') == restart_count
         assert 'MQTT subprocess exited unexpectedly; restarting' not in stderr
-        assert len([row for row in rows() if row['kind'] == 'parent']) == 2
+        assert len([row for row in rows() if row['kind'] == 'parent']) == restart_count + 1
         assert all(not Path(f"/proc/{row['pid']}").exists() for row in worker_rows)
+        helpers = [pid for row in rows() if row['kind'] in ('helpers', 'final_helpers') for pid in row['pids']]
+        assert len(helpers) >= restart_count
+        deadline = time.monotonic() + 3
+        while any(Path(f'/proc/{pid}').exists() for pid in helpers) and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert all(not Path(f'/proc/{pid}').exists() for pid in helpers)
     finally:
         try:
             os.killpg(process.pid, signal.SIGTERM)

@@ -2,11 +2,13 @@ from app.bootstrap import DEFAULT_PORT, REPO_ROOT, preflight, prepare_native_sta
 
 # Configuration bootstrap belongs exclusively to the native parent.
 if __name__ == "__main__":
+    from app.process_helpers import reap_reexec_helpers
+
+    reap_reexec_helpers()
     prepare_native_startup()
 
 import json
 import logging
-import multiprocessing
 import signal
 import sqlite3
 import sys
@@ -49,7 +51,8 @@ from app.model_validation import validate_model_artifact
 from app.mqtt_connection import configure_mqtt_client
 from app.mqtt_runtime import MqttRuntimeDiagnostics, get_mqtt_runtime_status
 from app.mqtt_settings import MqttSettings, mqtt_settings_from_config
-from app.process_control import WorkerSupervisor, configure_worker_signals
+from app.process_control import APPLICATION_CONTEXT, WorkerSupervisor, initialize_worker
+from app.process_helpers import child_pids, helper_handoff
 from app.queries import get_common_name, get_scientific_name
 from app.retention_schedule import parse_retention_schedule
 from app.retention_scheduler import (
@@ -100,6 +103,7 @@ MAX_SNAPSHOT_DIMENSION = 8192
 Image.MAX_IMAGE_PIXELS = MAX_SNAPSHOT_PIXELS
 warnings.filterwarnings('error', category=Image.DecompressionBombWarning)
 SCHEDULER_RESTART_INITIAL_SECONDS = 5.0
+create_worker_process = APPLICATION_CONTEXT.Process
 SCHEDULER_RESTART_MAX_SECONDS = 60.0
 SCHEDULER_RESTART_STABLE_SECONDS = 300.0
 SCHEDULER_PARENT_SHUTDOWN_GRACE_SECONDS = (
@@ -1057,8 +1061,8 @@ def _mqtt_runtime_settings(userdata=None):
     return mqtt_settings_from_config(normalize_config(config).config)
 
 
-def run_webui(mqtt_runtime_reader=None, runtime_config=None, database_path=None):
-    configure_worker_signals()
+def run_webui(mqtt_runtime_reader=None, runtime_config=None, database_path=None, restart_capability=None):
+    initialize_worker('webui', restart_capability)
     if runtime_config is not None:
         configure_worker_runtime(runtime_config, database_path)
     logger.info("Starting Flask app")
@@ -1105,50 +1109,55 @@ def initialize_worker_classifier(runtime_writer=None):
 
 
 def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None):
-    configure_worker_signals()
-    if runtime_config is not None:
-        configure_worker_runtime(runtime_config, database_path)
+    initialize_worker('mqtt')
+    terminating = False
 
-    if runtime_writer is not None:
-        runtime_writer.record("started")
-
-    settings = _mqtt_runtime_settings()
-
-    loaded_model = initialize_worker_classifier(runtime_writer)
-
-    logger.info("Classifier initialized in MQTT subprocess")
-    logger.info(
-        "Starting MQTT client. Connecting to: %s",
-        settings.host,
-    )
-
-    now = datetime.now()
-
-    current_time = now.strftime(
-        "%Y%m%d%H%M%S"
-    )
-
-    client = mqtt.Client(
-        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-        client_id="birdspeciesid" + current_time
-    )
-    context = MqttConsumerContext(settings, runtime_writer)
-    client.user_data_set(context)
-
-    client.on_message = on_message
-    client.on_subscribe = on_subscribe
-    client.on_disconnect = on_disconnect
-    client.on_connect = on_connect
-
-    configure_mqtt_client(client, settings)
-
-    # Thread ownership belongs to this supervised child, after native model
-    # initialization/fork. TERM unwinds the context before process exit.
     def terminate(signum, frame):
-        raise SystemExit(0)
+        nonlocal terminating
+        if not terminating:
+            terminating = True
+            raise SystemExit(0)
 
     previous_term = signal.signal(signal.SIGTERM, terminate)
     try:
+        if runtime_config is not None:
+            configure_worker_runtime(runtime_config, database_path)
+
+        if runtime_writer is not None:
+            runtime_writer.record("started")
+
+        settings = _mqtt_runtime_settings()
+
+        loaded_model = initialize_worker_classifier(runtime_writer)
+
+        logger.info("Classifier initialized in MQTT subprocess")
+        logger.info(
+            "Starting MQTT client. Connecting to: %s",
+            settings.host,
+        )
+
+        now = datetime.now()
+
+        current_time = now.strftime(
+            "%Y%m%d%H%M%S"
+        )
+
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id="birdspeciesid" + current_time
+        )
+        context = MqttConsumerContext(settings, runtime_writer)
+        client.user_data_set(context)
+
+        client.on_message = on_message
+        client.on_subscribe = on_subscribe
+        client.on_disconnect = on_disconnect
+        client.on_connect = on_connect
+
+        configure_mqtt_client(client, settings)
+
+        # Thread ownership belongs to this supervised child, after native model
+        # initialization. TERM unwinds the context before process exit.
         cameras = (config or {}).get('frigate', {}).get('camera', [])
         terminal = TerminalClassifier(
             frigate_client, classify_snapshot, model_id=terminal_model_identity(loaded_model),
@@ -1230,10 +1239,13 @@ def _main(lifecycle):
             config_snapshot=build_scheduler_config_snapshot(config)
         )
 
+    previous_children = child_pids()
     mqtt_runtime = MqttRuntimeDiagnostics()
     with WorkerSupervisor(
-        multiprocessing.Process, on_workers_stopped=mqtt_runtime.close,
+        create_worker_process, on_workers_stopped=mqtt_runtime.close,
+        restart_context=lambda: helper_handoff(previous_children),
     ) as workers:
+        restart_capability = workers.create_restart_capability()
         mqtt_process = None
         if setup_issues:
             logger.warning(
@@ -1243,11 +1255,13 @@ def _main(lifecycle):
                 ', '.join(setup_issues),
                 config.get('webui', {}).get('port', DEFAULT_PORT),
             )
-            flask_process = workers.start(run_webui, args=(mqtt_runtime.reader, config, DBPATH))
+            flask_process = workers.start(run_webui, args=(mqtt_runtime.reader, config, DBPATH, restart_capability))
         else:
             logger.info("Starting processes for Flask and MQTT")
-            flask_process = workers.start(run_webui, args=(mqtt_runtime.reader, config, DBPATH))
+            flask_process = workers.start(run_webui, args=(mqtt_runtime.reader, config, DBPATH, restart_capability))
             mqtt_process = _start_mqtt_worker(workers, mqtt_runtime)
+
+        workers.register_web_worker(flask_process)
 
         if scheduler_state is not None:
             logger.info("Starting native retention scheduler process")
@@ -1257,6 +1271,9 @@ def _main(lifecycle):
         # respawn during shutdown or after the Flask worker has exited.
         startup.mark_succeeded()
         while not workers.stopping and flask_process.is_alive():
+            workers.poll_restart()
+            if workers.stopping:
+                break
             if mqtt_process is None:
                 flask_process.join(timeout=0.5)
             else:
@@ -1275,6 +1292,9 @@ def _main(lifecycle):
         if workers.received_signal is not None:
             action = "Restart" if workers.restart_requested else "Shutdown"
             logger.info("%s requested by signal %s; stopping all workers", action, workers.received_signal)
+        elif not workers.stopping and flask_process.exitcode not in (None, 0):
+            logger.error('Web worker exited unexpectedly (code=%s); stopping WAMF', flask_process.exitcode)
+            return 1
 
     logger.info("WAMF stopped; all child processes joined")
 
@@ -1284,4 +1304,4 @@ if __name__ == '__main__':
     configure_logging()
     logger.info("Calling main")
 
-    main()
+    raise SystemExit(main() or 0)

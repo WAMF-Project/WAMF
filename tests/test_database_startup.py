@@ -82,7 +82,7 @@ def supervisor_harness(monkeypatch, candidate):
         processes.append((target, args, child))
         return child
     factory = MagicMock(side_effect=process)
-    monkeypatch.setattr(speciesid.multiprocessing, 'Process', factory)
+    monkeypatch.setattr(speciesid, 'create_worker_process', factory)
     health = MagicMock()
     monkeypatch.setattr(speciesid, 'start_health_monitor', health)
     metadata = MagicMock()

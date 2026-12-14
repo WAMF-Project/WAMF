@@ -20,7 +20,7 @@ def test_supervisor_stops_all_children_before_joining_and_restores_handlers(sign
     children = [MagicMock(pid=101), MagicMock(pid=102)]
     for index, child in enumerate(children):
         child.terminate.side_effect = lambda index=index: calls.append(('terminate', index))
-        child.join.side_effect = lambda index=index: calls.append(('join', index))
+        child.join.side_effect = lambda timeout=None, index=index: calls.append(('join', index))
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     with WorkerSupervisor(MagicMock(side_effect=children)) as workers:
         workers.start(lambda: None)
@@ -41,7 +41,7 @@ def test_startup_failure_cleans_up_already_started_children():
         workers.start(lambda: None)
         workers.start(lambda: None)
     running.terminate.assert_called_once()
-    running.join.assert_called_once()
+    running.join.assert_called_once_with(timeout=10)
     failed.terminate.assert_not_called()
     failed.join.assert_not_called()
 
@@ -55,7 +55,7 @@ def test_signal_during_start_keeps_child_tracked():
         assert workers.start(lambda: None) is None
     factory.assert_called_once()
     child.terminate.assert_called_once()
-    child.join.assert_called_once()
+    child.join.assert_called_once_with(timeout=10)
 
 
 def test_inherited_handler_does_not_swallow_termination_before_worker_initializes():
@@ -70,7 +70,12 @@ def test_inherited_handler_does_not_swallow_termination_before_worker_initialize
 
 def test_supervisor_kills_graceful_worker_after_bounded_join():
     child = MagicMock(pid=101)
-    child.is_alive.side_effect = [True, True]
+    child.is_alive.return_value = True
+    child.exitcode = None
+    def joined(timeout=None):
+        if timeout == 5:
+            child.exitcode = -9
+    child.join.side_effect = joined
 
     with WorkerSupervisor(MagicMock(return_value=child)) as workers:
         workers.start(lambda: None, shutdown_grace_seconds=30)
@@ -78,7 +83,7 @@ def test_supervisor_kills_graceful_worker_after_bounded_join():
     child.terminate.assert_called_once()
     child.join.assert_any_call(timeout=30)
     child.kill.assert_called_once()
-    assert child.join.call_args_list[-1].kwargs == {}
+    assert child.join.call_args_list[-1].kwargs == {'timeout': 5}
 
 
 @pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM])
@@ -97,11 +102,11 @@ def test_watchdog_does_not_respawn_when_shutdown_requested_during_wait(monkeypat
         if timeout is not None:
             signal.getsignal(signum)(signum, None)
     mqtt.join.side_effect = request_shutdown
-    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.multiprocessing.Process', side_effect=[flask, mqtt]) as factory:
+    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', side_effect=[flask, mqtt]) as factory:
         speciesid.main()
     assert factory.call_count == 2
     flask.terminate.assert_called_once()
-    flask.join.assert_called_once()
+    flask.join.assert_called_once_with(timeout=10)
     # The already-exited MQTT child is also reaped during cleanup.
     assert mqtt.join.call_args.kwargs == {'timeout': 10}
 
@@ -109,61 +114,7 @@ def test_watchdog_does_not_respawn_when_shutdown_requested_during_wait(monkeypat
 # Execute the actual native entry point and actual worker entry functions. Only
 # ML inference, external services, and Flask's socket-serving loop are replaced.
 # Signal handlers, multiprocessing, watchdog, and process reaping are real.
-RUNNER = r'''
-import json
-import os
-from pathlib import Path
-import runpy
-import signal
-import sys
-import time
-from unittest.mock import MagicMock
-
-import wamf_paths
-# The standalone supervisor must keep backup/restore and model writes temporary.
-wamf_paths.REPO_ROOT = Path(os.environ['WHOSATMYFEEDER_CONFIG']).parent
-
-
-def worker(role):
-    assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
-    assert (callable(signal.getsignal(signal.SIGTERM)) if role == 'mqtt'
-            else signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
-    record = json.dumps({'role': role, 'pid': os.getpid(), 'ppid': os.getppid()}) + '\n'
-    fd = os.open(os.environ['WORKER_PIDS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, record.encode())
-    os.close(fd)
-    if role == 'mqtt' and os.environ.get('CRASH_ONCE'):
-        try:
-            fd = os.open(os.environ['CRASH_ONCE'], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(fd)
-            return
-    while True:
-        time.sleep(1)
-
-from flask import Flask
-Flask.run = lambda self, **kwargs: worker('flask')
-import paho.mqtt.client as mqtt
-class Client:
-    def __init__(self, *args, **kwargs):
-        pass
-    def user_data_set(self, userdata):
-        self._userdata = userdata
-    def connect(self, *args):
-        pass
-    def loop_forever(self):
-        worker('mqtt')
-mqtt.Client = Client
-from app.frigate_client import FrigateClient, FrigateReviewError
-def no_review_network(*args, **kwargs):
-    raise FrigateReviewError('connection_error')
-FrigateClient._review_request = no_review_network
-from app import health
-health.start_health_monitor = lambda **kwargs: None
-runpy.run_path('speciesid.py', run_name='__main__')
-'''
+RUNNER = 'from tests.lifecycle_children import launch\nif __name__ == "__main__":\n    launch(\'shutdown\')\n'
 
 
 def _records(path):
@@ -185,7 +136,7 @@ def _wait_for_workers(process, path, count):
     pytest.fail('Workers did not become ready')
 
 
-def _run_signal_test(tmp_path, signum, setup, group_signal, crash_once=False):
+def _run_signal_test(tmp_path, signum, setup, group_signal, crash_once=False, repeat=False):
     config = {
         'admin': {'auth_enabled': False},
         'frigate': {'frigate_url': 'http://frigate',
@@ -202,6 +153,8 @@ def _run_signal_test(tmp_path, signum, setup, group_signal, crash_once=False):
     env = dict(os.environ, WHOSATMYFEEDER_CONFIG=str(config_path), WORKER_PIDS=str(pid_path))
     if crash_once:
         env['CRASH_ONCE'] = str(tmp_path / 'crashed')
+    if repeat:
+        env['REPEAT_TERM'] = '1'
     root = Path(__file__).resolve().parent.parent
     process = subprocess.Popen([sys.executable, '-c', RUNNER], cwd=root, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -215,6 +168,15 @@ def _run_signal_test(tmp_path, signum, setup, group_signal, crash_once=False):
             os.killpg(process.pid, signum)
         else:
             process.send_signal(signum)
+        if repeat:
+            deadline = time.monotonic() + 3
+            while not (tmp_path / 'mqtt-cleanup-started').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (tmp_path / 'mqtt-cleanup-started').exists()
+            assert process.poll() is None
+            # A second group TERM reaches the actual MQTT termination handler
+            # while its fixture client's finally block is still unwinding.
+            os.killpg(process.pid, signal.SIGTERM)
         _, stderr = process.communicate(timeout=10)
         assert process.returncode == 0, stderr
         assert 'all child processes joined' in stderr
@@ -223,6 +185,8 @@ def _run_signal_test(tmp_path, signum, setup, group_signal, crash_once=False):
         for record in records:
             assert not Path(f"/proc/{record['pid']}").exists(), 'Child survived or was not reaped'
         assert ('MQTT subprocess exited unexpectedly; restarting' in stderr) is crash_once
+        if repeat:
+            assert (tmp_path / 'mqtt-cleanup-finished').exists()
     finally:
         # Isolated session: this cannot signal the user's WAMF or pytest itself.
         # Teardown also prevents a broken regression from leaving orphan workers.
@@ -246,3 +210,8 @@ def test_native_process_tree_shutdown(tmp_path, signum, setup, group_signal):
 
 def test_watchdog_recovers_worker_then_shutdown_reaps_replacement(tmp_path):
     _run_signal_test(tmp_path, signal.SIGTERM, False, False, crash_once=True)
+
+
+@pytest.mark.parametrize('group_signal', [False, True])
+def test_repeated_term_finishes_actual_mqtt_cleanup(tmp_path, group_signal):
+    _run_signal_test(tmp_path, signal.SIGTERM, False, group_signal, repeat=True)

@@ -37,7 +37,11 @@ from app.database_restore_coordination import (
     read_restore_request,
 )
 from app.database_restore_storage import operation_store
-from app.process_control import INSTANCE_ID, native_restart_available, schedule_restart
+from app.process_control import (
+    get_instance_id,
+    native_restart_available,
+    schedule_restart,
+)
 from app.system_events import log_system_event
 from wamf_paths import get_database_backup_root, get_database_path
 
@@ -108,7 +112,7 @@ def database_status():
     head = _head(target)
     pending = read_restore_request()
     operation_id = pending['restore_operation'] if pending and pending['target_path'] == str(target) else None
-    return {'instance_id': INSTANCE_ID, 'native_restart': native_restart_available(),
+    return {'instance_id': get_instance_id(), 'native_restart': native_restart_available(),
             'job': _jobs().snapshot(), 'operation': _operation(operation_id) if operation_id else None,
             'retention_hold': retention_hold_active(target),
             'hold_operation_id': head['active_operation'] if head else None}
@@ -263,7 +267,7 @@ def database_restore_restart(identifier):
         if pending and pending['restore_operation'] == identifier and pending['status'] in ACTIVE_REQUESTS:
             if pending['target_path'] != str(_bound()) or not hmac.compare_digest(pending['confirmation_token'], token):
                 return {'success': False, 'code': 'confirmation_invalid'}, 409
-            return {'success': True, 'phase': 'pending_restart', 'instance_id': INSTANCE_ID}
+            return {'success': True, 'phase': 'pending_restart', 'instance_id': get_instance_id()}
         confirmed = confirm_restore_plan(identifier, token, bound_target_path=webui.DBPATH)
         if not confirmed.success:
             return restore_dto(confirmed), 409
@@ -271,7 +275,7 @@ def database_restore_restart(identifier):
         if queued:
             log_system_event('INFO', 'SYSTEM', 'Confirmed database restore queued for controlled restart', db_path=_bound())
             schedule_restart()
-    return {'success': True, 'phase': 'pending_restart', 'instance_id': INSTANCE_ID}
+    return {'success': True, 'phase': 'pending_restart', 'instance_id': get_instance_id()}
 
 
 @database_admin_bp.post('/retention-hold/acknowledge')

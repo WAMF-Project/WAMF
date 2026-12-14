@@ -64,7 +64,7 @@ from app.model_manager import ModelSelectionError, build_model_manager, select_m
 from app.mqtt_connection import MESSAGES, MqttProbeResult, probe_mqtt_connection
 from app.mqtt_presentation import build_mqtt_presentation
 from app.mqtt_settings import mqtt_settings_from_config
-from app.process_control import INSTANCE_ID, schedule_restart
+from app.process_control import get_instance_id, schedule_restart
 from app.retention_presentation import (
     build_retention_presentation,
     unavailable_retention_presentation,
@@ -303,7 +303,7 @@ def _settings_context(config, submitted_form=None, errors=(), field_errors=None)
         "api_token_configured": _secret_is_configured(
             secret_config, "api", "token_hash"
         ),
-        "restart_instance_id": INSTANCE_ID,
+        "restart_instance_id": get_instance_id(),
         "retention_timezones": _retention_timezones(),
         "species_override_rows": species_override_rows,
         "species_override_choices": species_override_choices,
@@ -703,7 +703,7 @@ def save_config():
 def restart_status():
     # A new value proves the parent re-executed, rather than just the old UI
     # continuing to answer during the response grace period.
-    return {"instance_id": INSTANCE_ID}, 200, {"Cache-Control": "no-store"}
+    return {"instance_id": get_instance_id()}, 200, {"Cache-Control": "no-store"}
 
 
 @admin_bp.after_request

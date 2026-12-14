@@ -20,7 +20,7 @@ from apscheduler.schedulers.base import SchedulerNotRunningError
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.calendarinterval import CalendarIntervalTrigger
 
-from app.process_control import configure_worker_signals
+from app.process_control import initialize_worker
 from app.retention_schedule import parse_retention_schedule
 from app.retention_service import run_retention
 
@@ -255,11 +255,12 @@ def run_scheduler_child(
     os.set_blocking(read_fd, False)
     os.set_blocking(write_fd, False)
     previous_wakeup_fd = -1
+    wakeup_installed = False
     scheduler_thread = None
     scheduler_errors = []
     shutdown_requested = False
     try:
-        configure_worker_signals()
+        initialize_worker('retention')
         schedule = parse_retention_schedule(config_snapshot)
         if not schedule.enabled:
             logger.info("Automatic retention scheduling is disabled")
@@ -281,6 +282,7 @@ def run_scheduler_child(
             write_fd,
             warn_on_full_buffer=False,
         )
+        wakeup_installed = True
         try:
             next_run = scheduler.get_job(SCHEDULED_JOB_ID).next_run_time
         except AttributeError:
@@ -349,7 +351,7 @@ def run_scheduler_child(
             return
         logger.info("Retention scheduler stopped")
     finally:
-        if previous_wakeup_fd != -1:
+        if wakeup_installed:
             signal.set_wakeup_fd(previous_wakeup_fd)
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)

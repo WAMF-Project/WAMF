@@ -26,7 +26,7 @@ def preserve_health_worker_state(monkeypatch, tmp_path):
     path.write_text('config_version: 2\n', encoding='utf-8')
     monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', str(path))
     monkeypatch.setattr(health, '_detection_worker_enabled', None)
-    monkeypatch.setattr(speciesid, 'configure_worker_signals', lambda: None)
+    monkeypatch.setattr(speciesid, 'initialize_worker', lambda *args: None)
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +654,7 @@ def test_parent_initializes_config_and_schema_before_spawning_workers(monkeypatc
         child = MagicMock()
         child.is_alive.return_value = False
         return child
-    with patch('speciesid.multiprocessing.Process', side_effect=process) as factory, patch('speciesid.log_system_event'):
+    with patch('speciesid.create_worker_process', side_effect=process) as factory, patch('speciesid.log_system_event'):
         speciesid.main()
     assert factory.call_count == 2
 

@@ -352,7 +352,7 @@ def test_supervisor_closes_manager_after_workers_and_before_reexec(monkeypatch):
     events = []
     process = MagicMock(pid=123)
     process.terminate.side_effect = lambda: events.append('terminate')
-    process.join.side_effect = lambda: events.append('join')
+    process.join.side_effect = lambda timeout=None: events.append('join')
     def close():
         assert not get_mqtt_runtime_status(owner.reader).is_current
         assert events == ['terminate', 'join']
@@ -374,7 +374,7 @@ def test_classifier_failure_keeps_generation_start_visible_until_supervisor_with
     import speciesid
 
     writer = runtime.begin_worker()
-    monkeypatch.setattr(speciesid, 'configure_worker_signals', lambda: None)
+    monkeypatch.setattr(speciesid, 'initialize_worker', lambda *args: None)
     monkeypatch.setattr(speciesid, 'config', {'mqtt': {'host': 'broker'},
                                            'classification': {'model': 'missing.tflite'}})
     monkeypatch.setattr(speciesid, 'initialize_classifier', MagicMock(side_effect=ValueError('PRIVATE')))
@@ -392,7 +392,7 @@ def test_worker_entry_wires_context_without_changing_client_setup(runtime, monke
     import speciesid
 
     writer = runtime.begin_worker()
-    monkeypatch.setattr(speciesid, 'configure_worker_signals', lambda: None)
+    monkeypatch.setattr(speciesid, 'initialize_worker', lambda *args: None)
     monkeypatch.setattr(speciesid, 'config', {
         'mqtt': {'host': 'broker', 'topic_prefix': 'expected'},
         'classification': {'model': 'model.tflite'},
@@ -498,9 +498,10 @@ def test_native_watchdog_withdraws_old_generation_before_starting_replacement(ru
             process.start.side_effect = start
         else:
             assert target is speciesid.run_webui
-            assert args == (runtime.reader, speciesid.config, speciesid.DBPATH)
+            assert args[:3] == (runtime.reader, speciesid.config, speciesid.DBPATH)
+            assert isinstance(args[3], __import__('app.process_control', fromlist=['RestartCapability']).RestartCapability)
         return process
-    monkeypatch.setattr(speciesid.multiprocessing, 'Process', factory)
+    monkeypatch.setattr(speciesid, 'create_worker_process', factory)
     speciesid.main()
     assert len(generations) == 2
     assert generations[0] != generations[1]
@@ -577,7 +578,7 @@ def test_native_supervisor_creates_diagnostics_before_any_worker(runtime, monkey
         child = MagicMock(pid=123)
         child.is_alive.return_value = False
         return child
-    monkeypatch.setattr(speciesid.multiprocessing, 'Process', process)
+    monkeypatch.setattr(speciesid, 'create_worker_process', process)
     speciesid.main()
     expected = ['diagnostics', 'run_webui']
     if not setup_required:

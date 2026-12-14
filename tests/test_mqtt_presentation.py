@@ -254,7 +254,7 @@ def test_native_flask_and_monitor_share_the_explicit_m3_read_boundary(monkeypatc
     import speciesid
 
     monkeypatch.setattr(speciesid, 'config', {})
-    monkeypatch.setattr(speciesid, 'configure_worker_signals', lambda: None)
+    monkeypatch.setattr(speciesid, 'initialize_worker', lambda *args: None)
     monkeypatch.setattr(speciesid, 'preflight', lambda source: [])
     monkeypatch.setattr(health, '_detection_worker_enabled', None)
     read = MagicMock(return_value=connected())

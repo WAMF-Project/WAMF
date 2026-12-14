@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -376,7 +377,7 @@ with patch('apscheduler.schedulers.blocking.BlockingScheduler.start') as start:
 
 
 def test_disabled_child_returns_without_constructing_scheduler(monkeypatch):
-    monkeypatch.setattr(retention_scheduler, "configure_worker_signals", MagicMock())
+    monkeypatch.setattr(retention_scheduler, "initialize_worker", MagicMock())
     factory = MagicMock()
 
     retention_scheduler.run_scheduler_child(
@@ -387,7 +388,7 @@ def test_disabled_child_returns_without_constructing_scheduler(monkeypatch):
 
 
 def test_child_shutdown_is_prompt_when_idle(monkeypatch):
-    monkeypatch.setattr(retention_scheduler, "configure_worker_signals", MagicMock())
+    monkeypatch.setattr(retention_scheduler, "initialize_worker", MagicMock())
     handlers = {}
     monkeypatch.setattr(
         retention_scheduler.signal,
@@ -397,28 +398,32 @@ def test_child_shutdown_is_prompt_when_idle(monkeypatch):
     scheduler = MagicMock()
     scheduler.get_job.return_value = SimpleNamespace(next_run_time="future")
     def request_shutdown_from_scheduler_thread():
+        scheduler.shutdown.assert_not_called()
         handlers[retention_scheduler.signal.SIGTERM](
             retention_scheduler.signal.SIGTERM, None
         )
-        scheduler.shutdown.assert_not_called()
 
     scheduler.start.side_effect = request_shutdown_from_scheduler_thread
     factory = MagicMock(return_value=scheduler)
     force_exit = MagicMock()
 
+    started = time.monotonic()
     retention_scheduler.run_scheduler_child(
         schedule_config(),
         scheduler_factory=factory,
-        shutdown_grace_seconds=0,
+        # Idle work still needs a scheduling turn to finish its thread. A zero
+        # budget legitimately forces exit if that thread has not returned yet.
+        shutdown_grace_seconds=1,
         force_exit=force_exit,
     )
 
     scheduler.shutdown.assert_called_once_with(wait=False)
     force_exit.assert_not_called()
+    assert time.monotonic() - started < .5
 
 
 def test_child_shutdown_force_exits_after_bounded_grace_when_active(monkeypatch):
-    monkeypatch.setattr(retention_scheduler, "configure_worker_signals", MagicMock())
+    monkeypatch.setattr(retention_scheduler, "initialize_worker", MagicMock())
     handlers = {}
     monkeypatch.setattr(
         retention_scheduler.signal,
@@ -710,7 +715,7 @@ def test_native_supervisor_starts_exactly_one_scheduler_only_when_enabled(
         scheduler.is_alive.side_effect = [True, False]
         processes.append(scheduler)
     factory = MagicMock(side_effect=processes)
-    monkeypatch.setattr(speciesid.multiprocessing, "Process", factory)
+    monkeypatch.setattr(speciesid, "create_worker_process", factory)
 
     speciesid.main()
 
@@ -744,7 +749,7 @@ def test_scheduler_starts_even_when_mqtt_frigate_readiness_disables_detector(
     scheduler = MagicMock(pid=103)
     scheduler.is_alive.side_effect = [True, False]
     factory = MagicMock(side_effect=[flask, scheduler])
-    monkeypatch.setattr(speciesid.multiprocessing, "Process", factory)
+    monkeypatch.setattr(speciesid, "create_worker_process", factory)
 
     speciesid.main()
 

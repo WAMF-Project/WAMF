@@ -8,28 +8,79 @@ no settings, payloads, exceptions or broker addresses cross this boundary.
 Readers receive frozen ordinary data, never a proxy.
 
 Freshness is lifecycle based, not an event/heartbeat timeout. A quiet topic is
-healthy. The existing supervisor watchdog withdraws an exited worker within its
-normal 0.5-second check cycle, including SIGKILL. Manager failure reads unknown
-and diagnostic write failures never interrupt MQTT processing. The manager is
+healthy. The supervisor watchdog detects an exited worker on its normal 0.5-second
+check cycle, including SIGKILL. Lifecycle diagnostic RPCs have separate bounded
+control children; manager failure reads unknown and write failures never
+interrupt MQTT processing. The manager is
 closed after all workers are joined and before supervisor re-exec.
 
 Create this parent-owned boundary before starting application workers/threads.
 The native supervisor already does so: classifier initialization and its native
-LiteRT/XNNPACK threads belong exclusively to the MQTT child. Tests invoking the
-supervisor must release any interpreter they themselves created first. Keep
-the native fork lifecycle: spawn would introduce a resource-tracker helper
-which survives until exec and can become an unreaped child after re-exec.
+LiteRT/XNNPACK threads belong exclusively to the explicitly spawned MQTT child.
+The native restart boundary hands the resource tracker's owned child identity
+to the replacement interpreter for bounded reaping before new workers start.
 """
 
+import logging
+import os
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from multiprocessing import ProcessError
-from multiprocessing.managers import BaseManager
+from multiprocessing.connection import Client
+from multiprocessing.managers import BaseManager, State, dispatch
+from tempfile import TemporaryDirectory
 from threading import Lock
 
 from app.classifier_runtime import ClassifierRuntimeSnapshot
+from app.process_control import APPLICATION_CONTEXT, initialize_worker
 from app.review_runtime import ISSUE_CODES, ReviewRuntimeSnapshot
+
+logger = logging.getLogger(__name__)
+CONTROL_RPC_TIMEOUT = 2.0
+CONTROL_KILL_TIMEOUT = 1.0
+MANAGER_TERM_TIMEOUT = 1.0
+
+
+def _diagnostic_control(operation, address, authkey, store, generation):
+    """Disposable spawn child owns every potentially blocking transport step."""
+    initialize_worker('diagnostics-control')
+    if operation == 'stop':
+        store.stop(generation)
+    elif operation == 'begin':
+        store.begin(generation)
+    else:
+        # Match BaseManager's shutdown protocol, but never run its unbounded
+        # Client/authentication/dispatch in the supervisor. dispatch is a
+        # CPython implementation API tested on both supported interpreters.
+        with Client(address, authkey=authkey) as connection:
+            dispatch(connection, None, 'shutdown')
+
+
+def _bounded_control(operation, manager, store=None, generation=None):
+    process = APPLICATION_CONTEXT.Process(
+        target=_diagnostic_control,
+        args=(operation, manager.address, bytes(manager._authkey), store, generation))
+    try:
+        process.start()
+        process.join(timeout=CONTROL_RPC_TIMEOUT)
+        if process.exitcode is None:
+            logger.warning('Diagnostics %s exceeded its %.1f-second RPC deadline',
+                           operation, CONTROL_RPC_TIMEOUT)
+            process.kill()
+            process.join(timeout=CONTROL_KILL_TIMEOUT)
+        if process.exitcode is None:
+            raise RuntimeError('Diagnostics control child did not terminate; restart refused')
+        return process.exitcode == 0
+    finally:
+        # Also own partial startup and exceptions during join/observation.
+        if process.pid is not None:
+            if process.exitcode is None:
+                process.kill()
+                process.join(timeout=CONTROL_KILL_TIMEOUT)
+            if process.exitcode is None:
+                raise RuntimeError('Diagnostics control child remains unresolved')
+            process.close()
 
 
 def _now():
@@ -92,9 +143,10 @@ class _RuntimeStore:
         with self._lock:
             return self._snapshot
 
-    def begin(self):
+    def begin(self, generation=None):
         with self._lock:
-            generation = uuid.uuid4().hex
+            if generation is None:
+                generation = uuid.uuid4().hex
             self._snapshot = MqttRuntimeSnapshot(
                 worker_generation=generation, connection_state="starting",
                 reason_code=None, updated_at=_now(), is_current=True,
@@ -243,19 +295,90 @@ class MqttRuntimeDiagnostics:
     """Parent-only owner. Pass reader/writer handles explicitly to children."""
 
     def __init__(self):
-        self._manager = _RuntimeManager(shutdown_timeout=1.0)
-        self._manager.start()
-        self._store = self._manager.MqttRuntimeStore()
+        self._owner_pid = os.getpid()
+        self._closed = False
+        # Own the socket directory in the supervisor so forced termination
+        # cannot strand the manager's listener pathname or temporary directory.
+        self._directory = TemporaryDirectory(prefix='wamf-diagnostics-')
+        self._manager = _RuntimeManager(
+            address=os.path.join(self._directory.name, 'manager.sock'),
+            ctx=APPLICATION_CONTEXT, shutdown_timeout=1.0)
+        try:
+            self._manager.start(initializer=initialize_worker, initargs=('diagnostics',))
+            self._store = self._manager.MqttRuntimeStore()
+        except Exception:
+            self.close()
+            raise
         self.reader = MqttRuntimeReader(self._store)
 
     def begin_worker(self):
-        return MqttRuntimeWriter(self._store, self._store.begin())
+        self._assert_owner()
+        if self._closed:
+            raise RuntimeError('Diagnostics manager is closed')
+        # The supervisor chooses the observational generation; confirmation
+        # still occurs in the store. A stalled watchdog replacement must reach
+        # supervisor cleanup rather than blocking on a synchronous proxy RPC.
+        generation = uuid.uuid4().hex
+        if not _bounded_control('begin', self._manager, self._store, generation):
+            raise RuntimeError('Could not initialise diagnostics worker generation')
+        return MqttRuntimeWriter(self._store, generation)
+
+    def _assert_owner(self):
+        if os.getpid() != self._owner_pid:
+            raise RuntimeError('Only the diagnostics owner may control its manager')
 
     def stop_worker(self, writer):
-        try:
-            self._store.stop(writer.generation)
-        except (EOFError, OSError, RuntimeError, AttributeError, TypeError, ValueError, ProcessError):
+        self._assert_owner()
+        if self._closed:
             return
+        if not _bounded_control('stop', self._manager, self._store, writer.generation):
+            logger.warning('Could not withdraw diagnostics worker generation')
 
     def close(self):
-        self._manager.shutdown()
+        self._assert_owner()
+        if self._closed:
+            return
+        # BaseManager exposes no public Process handle or bounded shutdown RPC.
+        # Isolate its stable CPython ownership/finalizer state here. Never use
+        # numeric PIDs to signal or reap: Process enforces creator ownership.
+        process = getattr(self._manager, '_process', None)
+        shutdown = getattr(self._manager, 'shutdown', None)
+        if shutdown is not None:
+            shutdown.cancel()
+        self._manager._state.value = State.SHUTDOWN
+        if process is None or process.pid is None:
+            self._directory.cleanup()
+            self._closed = True
+            return
+        errors = []
+
+        def attempt(operation, action):
+            try:
+                return action()
+            except Exception as error:
+                logger.exception('Diagnostics manager cleanup failed: %s', operation)
+                errors.append(error)
+
+        if process.exitcode is None:
+            graceful = attempt('shutdown control', lambda: _bounded_control('shutdown', self._manager))
+            if not graceful:
+                logger.warning('Graceful diagnostics manager shutdown failed')
+            attempt('graceful join', lambda: process.join(timeout=MANAGER_TERM_TIMEOUT))
+            if process.exitcode is None:
+                logger.warning('Terminating unresponsive owned diagnostics manager')
+                attempt('terminate', process.terminate)
+                attempt('terminate join', lambda: process.join(timeout=MANAGER_TERM_TIMEOUT))
+            if process.exitcode is None:
+                logger.warning('Killing unresponsive owned diagnostics manager')
+                attempt('kill', process.kill)
+                attempt('kill join', lambda: process.join(timeout=MANAGER_TERM_TIMEOUT))
+        else:
+            attempt('reap', lambda: process.join(timeout=0))
+        if process.exitcode is None:
+            errors.append(RuntimeError('Diagnostics manager did not terminate; restart refused'))
+        else:
+            attempt('socket directory removal', self._directory.cleanup)
+            self._closed = not errors
+        if errors:
+            raise RuntimeError('Diagnostics manager cleanup failed; restart refused') from ExceptionGroup(
+                'Diagnostics cleanup failures', errors)
