@@ -1,12 +1,14 @@
 """Bounded aiohttp transport behind WAMF's synchronous Frigate interface."""
 
 import asyncio
+import logging
 import math
 import os
 import ssl
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from functools import partial
 
 import aiohttp
 import requests
@@ -20,6 +22,8 @@ from requests.utils import (
 from yarl import URL
 
 _CANCEL_EVENT = ContextVar('frigate_cancel_event', default=None)
+logger = logging.getLogger(__name__)
+_STREAM_CLEANUP_SECONDS = 1.0
 
 
 class FrigateTransportError(Exception):
@@ -184,34 +188,39 @@ async def _response(method, url, *, max_bytes, timeout, params=None, data=None, 
     deadline, event = time.monotonic() + total, _CANCEL_EVENT.get()
     _check_deadline(deadline, event)
     url, context, proxy = _environment(url, request_headers)
-    resolver = aiohttp.AsyncResolver()
-    connector = None
-    bounded = None
-    try:
+    async with AsyncExitStack() as resources:
+        resolver = aiohttp.AsyncResolver()
+        resources.push_async_exit(partial(_close_async_resource, resolver, 'resolver cleanup'))
         connector = aiohttp.TCPConnector(resolver=resolver, ssl=context)
-        async with aiohttp.ClientSession(connector=connector, timeout=client_timeout,
-                                         auto_decompress=False, trust_env=False,
-                                         middlewares=(_single_attempt,)) as session:
-            response = await _io(lambda: session.request(
-                method, url, params=params, data=data, headers=request_headers,
-                proxy=proxy, allow_redirects=False, timeout=client_timeout), deadline, event)
+        resources.push_async_exit(partial(_close_async_resource, connector, 'connector cleanup'))
+        session = aiohttp.ClientSession(connector=connector, timeout=client_timeout,
+                                        auto_decompress=False, trust_env=False,
+                                        middlewares=(_single_attempt,))
+        resources.push_async_exit(partial(_close_async_resource, session, 'session cleanup'))
+        response = await _io(lambda: session.request(
+            method, url, params=params, data=data, headers=request_headers,
+            proxy=proxy, allow_redirects=False, timeout=client_timeout), deadline, event)
+        bounded = None
+
+        def close_response(exc_type, primary, traceback):
+            if bounded is not None:
+                bounded.closed = True
             try:
-                if response.status not in accepted_statuses:
-                    raise FrigateTransportError('http_error', status_code=response.status)
-                encoding = ','.join(response.headers.getall('Content-Encoding', []))
-                if not allow_encoded_status and encoding.strip().lower() not in ('', 'identity'):
-                    raise FrigateTransportError('content_encoding')
-                if max_bytes is not None:
-                    bounded = _AsyncResponse(response, max_bytes, deadline, event)
-                yield response.status if bounded is None else bounded
-            finally:
-                if bounded is not None:
-                    bounded.closed = True
                 response.close()
-    finally:
-        if connector is not None:
-            await connector.close()
-        await resolver.close()
+            except BaseException as error:
+                if primary is None:
+                    raise
+                _secondary_failure(primary, error, 'response close')
+
+        resources.push(close_response)
+        if response.status not in accepted_statuses:
+            raise FrigateTransportError('http_error', status_code=response.status)
+        encoding = ','.join(response.headers.getall('Content-Encoding', []))
+        if not allow_encoded_status and encoding.strip().lower() not in ('', 'identity'):
+            raise FrigateTransportError('content_encoding')
+        if max_bytes is not None:
+            bounded = _AsyncResponse(response, max_bytes, deadline, event)
+        yield response.status if bounded is None else bounded
 
 
 async def _read_request(method, url, **kwargs):
@@ -240,6 +249,148 @@ def read_request(method, url, **kwargs):
     """Complete a bounded response (or status-only POST) on one temporary loop."""
     _check_sync_context()
     return _run_sync(asyncio.run, _read_request(method, url, **kwargs))
+
+
+def _report_cleanup(primary, error, phase):
+    # Remote exception text/tracebacks can contain URLs and credentials.
+    code = error.code if isinstance(error, FrigateTransportError) else None
+    logger.error('Frigate streaming %s failed: %s (code=%s)', phase, type(error).__name__, code)
+    primary.add_note(f'Frigate streaming {phase} failed: {type(error).__name__}')
+
+
+def _secondary_failure(primary, error, phase):
+    # A termination request must not turn into an ordinary request failure.
+    # Once unwinding an interrupt, subsequent cleanup errors cannot replace it.
+    if isinstance(primary, Exception) and not isinstance(error, Exception):
+        _report_cleanup(error, primary, phase)
+        raise error
+    _report_cleanup(primary, error, phase)
+
+
+async def _close_async_resource(resource, phase, exc_type, primary, traceback):
+    try:
+        await resource.close()
+    except BaseException as error:
+        if primary is None:
+            raise
+        _secondary_failure(primary, error, phase)
+
+
+@contextmanager
+def _streaming_runner():
+    runner = asyncio.Runner()
+    primary = None
+    try:
+        runner.__enter__()
+        yield runner
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            runner.close()
+        except BaseException as error:
+            if primary is None:
+                raise
+            _secondary_failure(primary, error, 'loop cleanup')
+
+
+class _StreamingOperations:
+    """Retain Runner's context/signal policy, but own each operation task.
+
+    The factory is confined to this request's private loop. Only the root
+    operation is retained; internal tasks and completed chunks do not accrue.
+    """
+
+    def __init__(self, runner):
+        self.runner = runner
+        self.loop = runner.get_loop()
+        self.previous_factory = self.loop.get_task_factory()
+        self.operation = None
+        self.task = None
+        self.loop.set_task_factory(self._create_task)
+
+    def _create_task(self, loop, coro, **kwargs):
+        if self.previous_factory is None:
+            task = asyncio.Task(coro, loop=loop, **kwargs)
+        else:
+            task = self.previous_factory(loop, coro, **kwargs)
+        if coro is self.operation:
+            self.task = task
+        return task
+
+    def _wait(self, task, seconds, primary):
+        # asyncio.wait has a real deadline even if the target delays its first
+        # cancellation. Reuse the same waiter if another signal interrupts it.
+        waiter = self.loop.create_task(asyncio.wait({task}, timeout=seconds))
+        while not waiter.done():
+            try:
+                self.loop.run_until_complete(waiter)
+            except (SystemExit, KeyboardInterrupt) as interrupt:
+                _report_cleanup(primary, interrupt, 'repeated interrupt')
+                task.cancel()
+        waiter.result()
+
+    def _settle(self, primary):
+        task = self.task
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+            self._wait(task, _STREAM_CLEANUP_SECONDS, primary)
+            if not task.done():
+                logger.warning('Frigate streaming operation exceeded cancellation grace')
+                # Interrupt a coroutine that delayed cancellation for cleanup;
+                # this is a separate bounded final delivery, not wait_for's
+                # potentially unbounded wait for cancellation acknowledgement.
+                task.cancel()
+                self._wait(task, .1, primary)
+            if not task.done():
+                raise RuntimeError('Frigate streaming task did not stop')
+        if not task.cancelled():
+            error = task.exception()  # Retrieve even an already-completed error.
+            if error is not None and error is not primary:
+                _report_cleanup(primary, error, 'operation')
+
+    def run(self, awaitable, *, cleanup=False):
+        started = False
+
+        async def invoke():
+            nonlocal started
+            started = True
+            if cleanup:
+                async with asyncio.timeout(_STREAM_CLEANUP_SECONDS):
+                    return await awaitable
+            return await awaitable
+
+        if self.task is not None and not self.task.done():
+            # A failed cancellation must not permit connection closure while
+            # the previous read still owns it.
+            awaitable.close()
+            raise RuntimeError('Frigate streaming operation is unresolved')
+        self.operation = invoke()
+        self.task = None
+        try:
+            return self.runner.run(self.operation)
+        except BaseException as primary:
+            try:
+                self._settle(primary)
+            except BaseException as error:
+                if error is primary:
+                    raise
+                _report_cleanup(primary, error, 'task cleanup')
+                raise primary
+            raise
+        finally:
+            if not started:
+                awaitable.close()
+                self.operation.close()
+            self.operation = None
+            if self.task is not None and self.task.done():
+                self.task = None
+
+    def restore(self):
+        self.loop.set_task_factory(self.previous_factory)
 
 
 class BoundedResponse:
@@ -273,10 +424,24 @@ def request(method, url, **kwargs):
     filesystem operations performed by callers or CA/netrc configuration reads.
     """
     _check_sync_context()
-    with asyncio.Runner() as runner:
+    with _streaming_runner() as runner:
+        operations = _StreamingOperations(runner)
         owner = _response(method, url, **kwargs)
-        response = _run_sync(runner.run, owner.__aenter__())
+        primary = None
         try:
-            yield response if isinstance(response, int) else BoundedResponse(response, runner)
+            response = _run_sync(operations.run, owner.__aenter__())
+            try:
+                yield response if isinstance(response, int) else BoundedResponse(response, operations)
+            except BaseException as error:
+                primary = error
+                raise
+            finally:
+                try:
+                    _run_sync(lambda awaitable: operations.run(awaitable, cleanup=True),
+                              owner.__aexit__(None, None, None))
+                except BaseException as error:
+                    if primary is None:
+                        raise
+                    _secondary_failure(primary, error, 'response cleanup')
         finally:
-            _run_sync(runner.run, owner.__aexit__(None, None, None))
+            operations.restore()

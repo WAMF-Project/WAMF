@@ -28,3 +28,10 @@ def test_shutdown_and_task_cancellation(tmp_path, mode):
                                      scenarios.handshake_scenario, scenarios.signal_shutdown_scenario])
 def test_local_transport_behaviour(tmp_path, scenario):
     run_worker_scenario(scenario, tmp_path, timeout=15)
+
+
+@pytest.mark.parametrize('kind', ['term', 'int', 'callback', 'exit_callback'])
+@pytest.mark.parametrize('style', ['read', 'chunks'])
+def test_streaming_interrupt_owns_pending_task(tmp_path, kind, style):
+    run_worker_scenario(scenarios.streaming_interrupt_ownership_scenario,
+                        kind, style, tmp_path, timeout=15)

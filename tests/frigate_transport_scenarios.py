@@ -491,3 +491,91 @@ def signal_shutdown_scenario(root):
             signal.signal(signal.SIGTERM, previous)
         assert loops and all(loop.is_closed() for loop in loops)
         assert errors == []  # No transformed cancellation errors during Runner shutdown.
+
+
+def streaming_interrupt_ownership_scenario(kind, style, root):
+    """Interrupt only after the actual body-read task reaches its await."""
+    from contextlib import ExitStack
+
+    tasks, loops, errors, order = [], [], [], []
+    real_new_loop = asyncio.events.new_event_loop
+    real_read = transport._AsyncResponse.read
+    real_chunks = transport._AsyncResponse.iter_chunks
+    real_close = transport.aiohttp.ClientResponse.close
+    fired = False
+    primary = SystemExit if kind in ('term', 'exit_callback') else KeyboardInterrupt
+    signum = signal.SIGTERM if kind in ('term', 'exit_callback') else signal.SIGINT
+
+    def interrupt():
+        raise primary()
+
+    def arm():
+        nonlocal fired
+        task = asyncio.current_task()
+        if task not in tasks:
+            tasks.append(task)
+        if not fired:
+            fired = True
+            loop = asyncio.get_running_loop()
+            if kind in ('callback', 'exit_callback'):
+                loop.call_soon(interrupt)
+            else:
+                loop.call_soon(os.kill, os.getpid(), signum)
+
+    async def observed_read(self):
+        arm()
+        try:
+            return await real_read(self)
+        finally:
+            order.append('read-finished')
+
+    async def observed_chunks(self, chunk_size=65536):
+        arm()
+        try:
+            async for chunk in real_chunks(self, chunk_size):
+                yield chunk
+        finally:
+            order.append('read-finished')
+
+    def close(self):
+        if fired:
+            # Assert ordering while the resources are still test-owned.
+            assert all(task.done() and task.cancelled() for task in tasks)
+            order.append('response-closed')
+        return real_close(self)
+
+    def new_loop():
+        loop = real_new_loop()
+        loop.set_exception_handler(lambda loop, context: errors.append(context))
+        loops.append(loop)
+        return loop
+
+    def terminate(*args):
+        raise primary()
+
+    previous = signal.signal(signum, signal.default_int_handler if kind == 'int' else terminate)
+    try:
+        with clean_environment(Path(root)), server() as (httpd, base), ExitStack() as stack:
+            stack.enter_context(patch('asyncio.events.new_event_loop', new_loop))
+            stack.enter_context(patch.object(transport.aiohttp.ClientResponse, 'close', close))
+            if style == 'read':
+                stack.enter_context(patch.object(transport._AsyncResponse, 'read', observed_read))
+            else:
+                stack.enter_context(patch.object(transport._AsyncResponse, 'iter_chunks', observed_chunks))
+            started = time.monotonic()
+            with (pytest.raises(primary),
+                  transport.request('GET', base + '/body', max_bytes=20, timeout=5) as response):
+                if style == 'read':
+                    response.read()
+                else:
+                    next(response.iter_chunks())
+            assert time.monotonic() - started < 2
+        assert httpd.socket.fileno() == -1
+    finally:
+        signal.signal(signum, previous)
+    assert tasks and all(task.done() and task.cancelled() for task in tasks)
+    assert loops and all(loop.is_closed() for loop in loops)
+    assert order.index('read-finished') < order.index('response-closed')
+    assert errors == []
+    assert not [thread for thread in threading.enumerate()
+                if thread.name.startswith('Thread-') and not thread.daemon]
