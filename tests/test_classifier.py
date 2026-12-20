@@ -244,20 +244,21 @@ def test_failed_preparation_preserves_all_live_globals(monkeypatch):
     assert all(getattr(speciesid, name) is value for name, value in previous.items())
 
 
-def test_managed_worker_loads_validated_bundled_model_before_mqtt(monkeypatch):
+def test_managed_worker_loads_validated_bundled_model_before_mqtt_loop(monkeypatch):
     monkeypatch.setattr(speciesid, 'config', {
         'classification': {'model_id': 'bird', 'model_version': 'bundled-1'},
         'mqtt': {'host': 'fixture-broker'},
     })
     monkeypatch.setattr(speciesid, 'log_system_event', MagicMock())
     with patch('speciesid.mqtt.Client') as factory:
-        def connected(*args):
+        def loop():
             assert speciesid.classifier is not None
             assert speciesid.classifier_background_index == 964
             assert len(speciesid.classifier_display_names) == 965
-        factory.return_value.connect.side_effect = connected
+        factory.return_value.loop_forever.side_effect = loop
         speciesid.run_mqtt_client()
         factory.return_value.connect.assert_called_once_with('fixture-broker', 1883)
+        factory.return_value.loop_forever.assert_called_once_with()
 
 
 def test_managed_validation_failure_preserves_working_classifier(monkeypatch):

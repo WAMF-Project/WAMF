@@ -77,6 +77,9 @@ class DatabaseJobs:
         self.jobs = {}
         self.active = None
         self.reserved = False
+        self.closing = False
+        self.worker = None
+        self.cleanup_failed = False
 
     def snapshot(self, identifier=None):
         with self.lock:
@@ -93,7 +96,7 @@ class DatabaseJobs:
     @contextmanager
     def reserve_restart(self):
         with self.lock:
-            if self.active is not None or self.reserved:
+            if self.closing or self.active is not None or self.reserved:
                 raise ValueError('A database operation is still active')
             self.reserved = True
         try:
@@ -103,16 +106,11 @@ class DatabaseJobs:
                 self.reserved = False
 
     def start(self, kind, bound_path, *, backup_id=None, stream=None, cleanup=None):
-        with self.lock:
-            if self.active is not None or self.reserved:
-                raise ValueError('A database operation is still active')
-            identifier = secrets.token_hex(16)
-            cancelled = threading.Event()
-            self.jobs[identifier] = {'job_id': identifier, 'kind': kind, 'phase': 'preflight',
-                                     'done': False, 'cancel': cancelled, 'operation_id': None}
-            self.active = identifier
-
         def run():
+            # Wait for startup to commit before taking ownership of the job and its upload.
+            with self.lock:
+                if self.active != identifier:
+                    return
             try:
                 if kind == 'backup':
                     def progress(snapshot):
@@ -136,24 +134,43 @@ class DatabaseJobs:
                 self._publish(identifier, phase='failed', result={'success': False, 'code': 'storage_error',
                                                                  'message': 'Database operation could not complete.'})
             finally:
+                cleaned = False
                 try:
                     if cleanup is not None:
                         cleanup()
+                    cleaned = True
                 finally:
                     with self.lock:
+                        self.cleanup_failed |= not cleaned
                         self.jobs[identifier]['done'] = True
                         self.active = None
                         while len(self.jobs) > 16:
                             self.jobs.pop(next(iter(self.jobs)))
 
-        try:
-            threading.Thread(target=run, name=f'wamf-database-{kind}', daemon=True).start()
-        except RuntimeError:
-            with self.lock:
+        with self.lock:
+            if self.closing or self.active is not None or self.reserved:
+                raise ValueError('A database operation is still active')
+            identifier = secrets.token_hex(16)
+            cancelled = threading.Event()
+            self.jobs[identifier] = {'job_id': identifier, 'kind': kind, 'phase': 'preflight',
+                                     'done': False, 'cancel': cancelled, 'operation_id': None}
+            self.active = identifier
+            try:
+                worker = threading.Thread(target=run, name=f'wamf-database-{kind}', daemon=True)
+                worker.start()
+            except BaseException:
                 self.jobs.pop(identifier)
                 self.active = None
-            raise
+                raise
+            self.worker = worker
         return identifier
+
+    def stop(self):
+        with self.lock:
+            self.closing = True
+            if self.active is not None:
+                self.jobs[self.active]['cancel'].set()
+            return self.worker
 
     def cancel(self, identifier):
         with self.lock:

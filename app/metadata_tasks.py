@@ -1,10 +1,13 @@
 import logging
 import queue
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 
+from app.database_lifecycle import DatabaseLifecycleError
 from app.queries import get_common_name, get_species_info, save_species_info
 from app.species_metadata import MetadataError, fetch_species_metadata
 from app.system_events import log_system_event
@@ -14,7 +17,8 @@ logger = logging.getLogger(__name__)
 _metadata_queue = queue.Queue(maxsize=256)
 _queued_species = set()
 _failed_until = OrderedDict()
-_worker_started = False
+_worker = None
+_worker_stop = threading.Event()
 _worker_lock = threading.Lock()
 
 
@@ -43,32 +47,37 @@ def refresh_species_metadata(scientific_name):
     )
 
 
+def _log_refresh_event(severity, message, error=None):
+    try:
+        if error is not None:
+            logger.warning("%s: %s", message, error)
+        log_system_event(severity, "SPECIES", message)
+    except Exception:
+        # Reporting can fail independently of the refresh, including in a log handler.
+        with suppress(Exception):
+            logger.exception("Unable to log metadata refresh event")
+
+
 def _metadata_worker():
     """Process metadata refreshes outside request handling."""
-    while True:
-        scientific_name = _metadata_queue.get()
+    while not _worker_stop.is_set():
+        try:
+            scientific_name = _metadata_queue.get(timeout=0.25)
+        except queue.Empty:
+            continue
 
         try:
-            if species_needs_metadata(get_species_info(scientific_name)):
-                refresh_species_metadata(scientific_name)
-                log_system_event(
-                    "INFO",
-                    "SPECIES",
-                    f"Refreshed metadata for {scientific_name}"
-                )
-        except MetadataError as exc:
+            if not species_needs_metadata(get_species_info(scientific_name)):
+                continue
+            refresh_species_metadata(scientific_name)
+        except (sqlite3.ProgrammingError, sqlite3.InternalError):
+            raise
+        except (MetadataError, sqlite3.DatabaseError, OSError, DatabaseLifecycleError) as exc:
             with _worker_lock:
                 _failed_until[scientific_name] = time.monotonic() + 15 * 60
-            logger.warning(
-                "Metadata refresh failed for %s: %s",
-                scientific_name,
-                exc,
-            )
-            log_system_event(
-                "WARN",
-                "SPECIES",
-                f"Metadata refresh failed for {scientific_name}"
-            )
+            _log_refresh_event("WARN", f"Metadata refresh failed for {scientific_name}", exc)
+        else:
+            _log_refresh_event("INFO", f"Refreshed metadata for {scientific_name}")
         finally:
             with _worker_lock:
                 _queued_species.discard(scientific_name)
@@ -76,10 +85,10 @@ def _metadata_worker():
 
 
 def start_metadata_worker():
-    global _worker_started
+    global _worker
 
     with _worker_lock:
-        if _worker_started:
+        if _worker_stop.is_set() or (_worker is not None and _worker.is_alive()):
             return
 
         worker = threading.Thread(
@@ -88,7 +97,13 @@ def start_metadata_worker():
             daemon=True
         )
         worker.start()
-        _worker_started = True
+        _worker = worker
+
+
+def stop_metadata_worker():
+    with _worker_lock:
+        _worker_stop.set()
+        return _worker
 
 
 def queue_metadata_refresh(scientific_name):
@@ -104,7 +119,7 @@ def queue_metadata_refresh(scientific_name):
         # Reserve cooldown capacity for every pending lookup, including failures.
         if len(_failed_until) + len(_queued_species) >= 4096:
             return False
-        if scientific_name in _queued_species or scientific_name in _failed_until:
+        if _worker_stop.is_set() or scientific_name in _queued_species or scientific_name in _failed_until:
             return False
         try:
             _metadata_queue.put_nowait(scientific_name)

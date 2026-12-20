@@ -25,9 +25,32 @@ def test_compose_persists_resolved_application_paths(compose_name, example_name,
     assert wamf_paths.get_clips_path() == Path(mounts['./media']) / 'wamf/clips'
     assert wamf_paths.get_models_path(config) == Path(mounts['./data']) / 'models'
     assert service['ports'] == ['7767:7767']
+    assert service['stop_grace_period'] == '45s'
     assert config['webui']['port'] == 7767
     assert config['webui']['host'] == '0.0.0.0'
     assert service['environment'] == {'TZ': 'Europe/London'}
+
+
+def test_dockerfile_applies_only_pinned_debian_security_updates():
+    instructions = []
+    current = ''
+    for raw_line in (ROOT / 'Dockerfile').read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.endswith('\\'):
+            current += line[:-1].rstrip() + ' '
+        else:
+            instructions.append(current + line)
+            current = ''
+    assert current == ''
+    apt_commands = [line for line in instructions if line.startswith('RUN ') and 'apt-get' in line]
+    assert len(apt_commands) == 1
+    assert ' '.join(apt_commands[0].split()) == (
+        'RUN apt-get update && apt-get install -y --only-upgrade --no-install-recommends '
+        'login.defs=1:4.17.5-0+deb13u1 passwd=1:4.17.5-0+deb13u1 '
+        '&& rm -rf /var/lib/apt/lists/*'
+    )
 
 
 def test_dockerfile_includes_runtime_and_bootstrap_resources():
@@ -35,8 +58,8 @@ def test_dockerfile_includes_runtime_and_bootstrap_resources():
     copies = {}
     for line in lines:
         if line.startswith('COPY '):
-            source, destination = shlex.split(line)[1:]
-            copies[source] = destination
+            *sources, destination = shlex.split(line)[1:]
+            copies.update(dict.fromkeys(sources, destination))
     for resource in ('model.tflite', 'birdnames.db', 'speciesid.py', 'webui.py',
                      'wamf_paths.py', 'version.py', 'retention.py', 'app/',
                      'routes/', 'templates/', 'static/', 'integrations/', 'models/'):
@@ -44,7 +67,9 @@ def test_dockerfile_includes_runtime_and_bootstrap_resources():
         assert (ROOT / resource).exists()
     assert copies['config/config.yml.example'] == '/usr/local/share/wamf/config.yml.example'
     assert copies['scripts/docker-entrypoint.sh'] == '/usr/local/bin/wamf-entrypoint'
-    assert 'FROM python:3.11-slim' in lines
+    assert [line for line in lines if line.startswith('FROM ')] == [
+        'FROM python:3.14.11-slim-trixie@sha256:fdf871d39d588d384e803adde1436664fd3edef1edee65e75385d6336ab6f55b',
+    ]
     assert 'EXPOSE 7767' in lines
     assert 'CMD ["python", "./speciesid.py"]' in lines
     assert 'ENTRYPOINT ["sh", "/usr/local/bin/wamf-entrypoint"]' in lines

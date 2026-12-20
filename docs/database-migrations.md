@@ -70,19 +70,20 @@ Production database initialization is owned by `speciesid.main()`. After native
 configuration bootstrap, the parent loads and validates canonical runtime
 configuration, resolves its database path from that snapshot, and calls
 `ensure_schema()` once. The migration connection is committed/closed before
-storage setup and runtime binding, the startup database event, diagnostic manager,
+storage setup and runtime binding, the startup database event, diagnostic relay,
 or any Flask, MQTT/classifier, or retention worker starts.
 
 Imports of `webui` and `speciesid` perform no configuration loading, storage
 creation, database opening, or migrations. Flask construction/blueprint
 registration is inert. The former `speciesid.setupdb()` wrapper has been removed.
 
-The parent passes its configuration snapshot and resolved path explicitly to
-Flask and MQTT workers. Each binds existing DB path overrides for classifier
-writes, routes, queries/metadata, health, and system events without migration or
-YAML reload. This applies to initial workers and watchdog replacements under
-both fork and spawn. Retention receives its existing configuration snapshot with
-the same absolute database path; its scheduling semantics are unchanged.
+Core passes each direct-exec worker its configuration snapshot on an anonymous
+memory descriptor and the resolved database path over private control IPC. Each
+worker acquires a database consumer lease before binding its runtime. Flask and
+MQTT bind existing DB path overrides for classifier writes, routes,
+queries/metadata, health, and system events. Retention receives its own
+configuration projection and the same absolute path. Initial workers and
+watchdog replacements use Core's snapshot without reloading YAML or migrating.
 
 Flask starts health monitoring only after binding; metadata work remains lazy
 and can start only once requests are served. Saving configuration does not move

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+MAX_COUNT = 2**31 - 1
 ISSUE_CODES = frozenset({
     'malformed_review', 'malformed_event', 'membership_conflict', 'camera_mismatch',
     'database_write_failed', 'api_unavailable', 'unsupported', 'review_missing',
@@ -36,7 +37,7 @@ class ReviewRuntimeSnapshot:
                 and self.worker_state in ('unknown', 'running', 'stopped', 'failed')
                 and self.api_state in ('unknown', 'available', 'degraded', 'unsupported')
                 and self.error_code in ISSUE_CODES | {None}
-                and all(type(value) is int and value >= 0 for value in (
+                and all(type(value) is int and 0 <= value <= MAX_COUNT for value in (
                     self.active_reviews, self.closing_reviews, self.deferred_reviews,
                     self.unmatched_events, self.backlog, self.terminal_pending, self.terminal_retrying,
                     self.terminal_classified, self.terminal_rejected, self.terminal_failed,

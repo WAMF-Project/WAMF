@@ -52,9 +52,17 @@ def get_admin_password_hash(config):
     return get_admin_config(config).get('password_hash')
 
 
+_native_signing_key = None
+
+
+def set_native_signing_key(key):
+    global _native_signing_key
+    _native_signing_key = key
+
+
 def get_admin_session_secret(config):
     return (
-        os.environ.get('WAMF_SECRET_KEY')
+        _native_signing_key or os.environ.get('WAMF_SECRET_KEY')
         or get_admin_config(config).get('session_secret')
     )
 

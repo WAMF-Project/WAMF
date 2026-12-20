@@ -319,7 +319,7 @@ def load_config():
 
 
 def configure_runtime(runtime_config, database_path):
-    """Bind an already initialized DB; safe in forked or spawned workers."""
+    """Bind the runtime configuration and the database initialized by Core."""
     global config, DBPATH
     from app import health, queries, system_events
 

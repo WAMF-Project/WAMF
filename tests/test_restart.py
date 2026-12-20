@@ -15,51 +15,42 @@ from app.process_control import WorkerSupervisor
 
 
 @pytest.mark.parametrize('ordinary_stop', [None, signal.SIGINT, signal.SIGTERM])
-def test_restart_joins_all_workers_before_exec_and_stop_overrides_restart(ordinary_stop):
+def test_restart_joins_all_workers_and_releases_lease_before_exec(monkeypatch, ordinary_stop):
+    import speciesid
+
     events = []
     children = [MagicMock(pid=101), MagicMock(pid=102)]
     for i, child in enumerate(children):
         child.terminate.side_effect = lambda i=i: events.append(('terminate', i))
-        child.join.side_effect = lambda timeout=None, i=i: events.append(('join', i))
-    with (patch('app.process_control.reexec_application', side_effect=lambda: events.append(('exec',))) as reexec,
-          WorkerSupervisor(MagicMock(side_effect=children)) as workers):
-        workers.start(lambda: None)
-        workers.start(lambda: None)
+        child.wait.side_effect = lambda timeout, i=i: events.append(('join', i)) or 0
+    def supervise(lifecycle, workers):
+        lifecycle.callback(events.append, ('release',))
+        workers.children.update(dict.fromkeys(children, 10))
         workers._request_shutdown(signal.SIGUSR1, None)
-        workers._request_shutdown(signal.SIGUSR1, None)  # Duplicate is coalesced.
-        assert workers.start(lambda: None) is None
+        workers._request_shutdown(signal.SIGUSR1, None)
+        assert workers.start('mqtt', {}, '/') is None
         if ordinary_stop:
             workers._request_shutdown(ordinary_stop, None)
             workers._request_shutdown(signal.SIGUSR1, None)
-    expected = [('terminate', 0), ('terminate', 1), ('join', 0), ('join', 1)]
+
+    monkeypatch.setattr(speciesid, '_main', supervise)
+    monkeypatch.setattr(speciesid, 'reexec_application', lambda: events.append(('exec',)))
+    speciesid.main()
+    expected = [('terminate', 0), ('terminate', 1), ('join', 0), ('join', 1), ('release',)]
     if ordinary_stop is None:
         expected.append(('exec',))
     assert events == expected
-    assert reexec.call_count == (ordinary_stop is None)
-
-
-def test_restart_reaps_scheduler_with_bounded_grace_before_reexec():
-    scheduler = MagicMock(pid=103)
-    scheduler.is_alive.side_effect = [True, False]
-    with (
-        patch('app.process_control.reexec_application') as reexec,
-        WorkerSupervisor(MagicMock(return_value=scheduler)) as workers,
-    ):
-        workers.start(lambda: None, shutdown_grace_seconds=32)
-        workers._request_shutdown(signal.SIGUSR1, None)
-
-    scheduler.terminate.assert_called_once()
-    scheduler.join.assert_called_once_with(timeout=32)
-    scheduler.kill.assert_not_called()
-    reexec.assert_called_once()
 
 
 @pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM])
 def test_stop_can_cancel_restart_after_children_have_been_joined(signum):
-    with (pytest.raises(SystemExit), patch('app.process_control.reexec_application') as reexec,
-          WorkerSupervisor(MagicMock()) as workers):
+    with WorkerSupervisor() as workers:
         workers._request_shutdown(signal.SIGUSR1, None)
-        reexec.side_effect = lambda: workers._request_shutdown(signum, None)
+        workers.stop()
+        workers.reexec_ready = True
+        with pytest.raises(SystemExit):
+            workers._request_shutdown(signum, None)
+        assert not workers.restart_requested
 
 
 def test_reexec_preserves_python_flags_arguments_and_environment(monkeypatch):
@@ -95,24 +86,9 @@ def test_restart_never_signals_an_unrelated_launcher(monkeypatch):
 
 @pytest.mark.usefixtures('standalone_startup_storage')
 def test_watchdog_does_not_respawn_during_restart(monkeypatch):
-    import speciesid
-    monkeypatch.setattr(speciesid, 'config', {
-        'frigate': {'frigate_url': 'http://frigate', 'camera': ['birdcam']},
-        'mqtt': {'host': 'mqtt', 'topic_prefix': 'frigate'},
-        'classification': {'model': 'model.tflite', 'threshold': 0.7},
-    })
-    flask, mqtt = MagicMock(pid=101), MagicMock(pid=102)
-    mqtt.is_alive.return_value = False
-    def request_restart(timeout=None):
-        if timeout is not None:
-            signal.getsignal(signal.SIGUSR1)(signal.SIGUSR1, None)
-    mqtt.join.side_effect = request_restart
-    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', side_effect=[flask, mqtt]) as factory, patch('app.process_control.reexec_application') as reexec:
-        speciesid.main()
-    assert factory.call_count == 2
-    flask.terminate.assert_called_once()
-    flask.join.assert_called_once_with(timeout=10)
-    reexec.assert_called_once()
+    from tests.test_shutdown import watchdog_signal
+
+    watchdog_signal(monkeypatch, signal.SIGUSR1)
 
 
 def test_save_only_reports_restart_required_without_scheduling(flask_client, monkeypatch, tmp_path):
@@ -150,6 +126,14 @@ LIFECYCLE_RUNNER = 'import os, sys\nsys.path.insert(0, os.environ["WAMF_TEST_REP
 ], ids=['foreground-restart', 'setup-save-and-restart', 'systemd-style-invocation'])
 @pytest.mark.parametrize('restart_count', [1, 3])
 def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, action, setup, absolute_invocation, restart_count):
+    _run_admin_restart(tmp_path, action, setup, absolute_invocation, restart_count)
+
+
+def test_real_admin_restart_reaps_an_mqtt_crash_before_reexec(tmp_path):
+    _run_admin_restart(tmp_path, 'restart', False, False, 1, mqtt_exits=True)
+
+
+def _run_admin_restart(tmp_path, action, setup, absolute_invocation, restart_count, *, mqtt_exits=False):
     import json
     root = Path(__file__).resolve().parent.parent
     config_path = tmp_path / 'config.yml'
@@ -160,15 +144,18 @@ def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, act
         'classification': {'model': 'model.tflite', 'threshold': 0.7},
         'storage': {'database_path': str(tmp_path / 'data/speciesid.db')},
         'media': {'snapshots_path': str(tmp_path / 'snapshots'), 'clips_path': str(tmp_path / 'clips')},
-    }))
+    }) + 'local_metadata:\n  installed_on: 2026-12-20\n')
     runner = tmp_path / 'native_runner.py'
     runner.write_text(LIFECYCLE_RUNNER)
     log_path = tmp_path / 'lifecycle.jsonl'
     env = dict(os.environ, WAMF_TEST_REPO=str(root), WHOSATMYFEEDER_CONFIG=str(config_path),
                LIFECYCLE_LOG=str(log_path), ENV_MARKER='preserve-me', ADMIN_ACTION=action, RESTART_COUNT=str(restart_count))
     env.pop('INITIAL_SETUP', None)
+    env.pop('MQTT_EXIT_BEFORE_RESTART', None)
     if setup:
         env['INITIAL_SETUP'] = '1'
+    if mqtt_exits:
+        env['MQTT_EXIT_BEFORE_RESTART'] = '1'
     invocation = [sys.executable, '-u', str(runner) if absolute_invocation else runner.name, 'original-argument']
     process = subprocess.Popen(invocation, cwd=tmp_path, env=env, start_new_session=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -207,11 +194,12 @@ def test_real_admin_restart_reexecutes_same_parent_without_orphans(tmp_path, act
         _, stderr = process.communicate(timeout=10)
         assert process.returncode == 0, stderr
         assert stderr.count('re-executing WAMF') == restart_count
-        assert 'MQTT subprocess exited unexpectedly; restarting' not in stderr
+        assert 'MQTT subprocess exited unexpectedly' not in stderr
+        assert ('Reaped MQTT subprocess that exited before shutdown (code=17)' in stderr) is mqtt_exits
         assert len([row for row in rows() if row['kind'] == 'parent']) == restart_count + 1
         assert all(not Path(f"/proc/{row['pid']}").exists() for row in worker_rows)
         helpers = [pid for row in rows() if row['kind'] in ('helpers', 'final_helpers') for pid in row['pids']]
-        assert len(helpers) >= restart_count
+        assert helpers == []  # No resident manager or tracker at re-exec or final exit.
         deadline = time.monotonic() + 3
         while any(Path(f'/proc/{pid}').exists() for pid in helpers) and time.monotonic() < deadline:
             time.sleep(.01)

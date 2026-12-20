@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -48,13 +49,10 @@ def get_scientific_name(common_name):
 
 
 def get_common_name(scientific_name):
-    conn = connect_names_db(NAMEDBPATH)
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT common_name FROM birdnames WHERE scientific_name = ?", (scientific_name,))
-    result = cursor.fetchone()
-
-    conn.close()
+    with closing(connect_names_db(NAMEDBPATH)) as conn:
+        result = conn.execute(
+            "SELECT common_name FROM birdnames WHERE scientific_name = ?", (scientific_name,)
+        ).fetchone()
 
     if result:
         return result[0]
@@ -74,75 +72,59 @@ def save_species_info(
     thumbnail_url=None
 ):
 
-    conn = connect_db(DBPATH)
-
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        INSERT OR REPLACE INTO species_info (
-            scientific_name,
-            common_name,
-            description,
-            wikipedia_url,
-            ebird_url,
-            inaturalist_url,
-            gbif_url,
-            last_updated,
-            thumbnail_url
+    with closing(connect_db(DBPATH)) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO species_info (
+                scientific_name,
+                common_name,
+                description,
+                wikipedia_url,
+                ebird_url,
+                inaturalist_url,
+                gbif_url,
+                last_updated,
+                thumbnail_url
+            )
+            VALUES (
+                ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?
+            )
+            """,
+            (
+                scientific_name,
+                common_name,
+                description,
+                wikipedia_url,
+                ebird_url,
+                inaturalist_url,
+                gbif_url,
+                thumbnail_url
+            )
         )
-        VALUES (
-            ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?
-        )
-        """,
-        (
-            scientific_name,
-            common_name,
-            description,
-            wikipedia_url,
-            ebird_url,
-            inaturalist_url,
-            gbif_url,
-            thumbnail_url
-        )
-    )
-
-    conn.commit()
-
-    conn.close()
+        conn.commit()
 
 def get_species_info(
     scientific_name
 ):
 
-    conn = connect_db(DBPATH)
-
-    
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        SELECT
-            scientific_name,
-            common_name,
-            description,
-            wikipedia_url,
-            ebird_url,
-            inaturalist_url,
-            gbif_url,
-            last_updated,
-            thumbnail_url
-        FROM species_info
-        WHERE scientific_name = ?
-        """,
-        (
-            scientific_name,
-        )
-    )
-
-    result = cursor.fetchone()
-
-    conn.close()
+    with closing(connect_db(DBPATH)) as conn:
+        result = conn.execute(
+            """
+            SELECT
+                scientific_name,
+                common_name,
+                description,
+                wikipedia_url,
+                ebird_url,
+                inaturalist_url,
+                gbif_url,
+                last_updated,
+                thumbnail_url
+            FROM species_info
+            WHERE scientific_name = ?
+            """,
+            (scientific_name,)
+        ).fetchone()
 
     if result:
         return dict(result)

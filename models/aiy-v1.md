@@ -45,7 +45,7 @@ Labels and compatibility:
 Reproduce offline after acquiring the pinned upstream CPU model:
 
 ```sh
-.venv312/bin/python scripts/package_aiy_birds.py /path/to/mobilenet_v2_1.0_224_inat_bird_quant.tflite /path/to/bird-aiy-v1.tflite
+.venv314/bin/python scripts/package_aiy_birds.py /path/to/mobilenet_v2_1.0_224_inat_bird_quant.tflite /path/to/bird-aiy-v1.tflite
 ```
 
 The script verifies upstream and bundled-label identities, preserves the entire

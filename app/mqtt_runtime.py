@@ -1,86 +1,28 @@
-"""Ephemeral production-consumer diagnostics owned by the native supervisor.
+"""MQTT observations and the immutable view relayed from Core to Flask."""
 
-One manager-hosted store serializes small snapshot replacements. A killed MQTT
-worker cannot hold its lock: the lock belongs to the manager's server thread.
-The supervisor owns generation changes and withdrawal; workers can update only
-their current generation. Only loaded-classifier identity/path/hash is added;
-no settings, payloads, exceptions or broker addresses cross this boundary.
-Readers receive frozen ordinary data, never a proxy.
-
-Freshness is lifecycle based, not an event/heartbeat timeout. A quiet topic is
-healthy. The supervisor watchdog detects an exited worker on its normal 0.5-second
-check cycle, including SIGKILL. Lifecycle diagnostic RPCs have separate bounded
-control children; manager failure reads unknown and write failures never
-interrupt MQTT processing. The manager is
-closed after all workers are joined and before supervisor re-exec.
-
-Create this parent-owned boundary before starting application workers/threads.
-The native supervisor already does so: classifier initialization and its native
-LiteRT/XNNPACK threads belong exclusively to the explicitly spawned MQTT child.
-The native restart boundary hands the resource tracker's owned child identity
-to the replacement interpreter for bounded reaping before new workers start.
-"""
-
-import logging
-import os
+import json
+import re
+import socket
+import time
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
-from multiprocessing import ProcessError
-from multiprocessing.connection import Client
-from multiprocessing.managers import BaseManager, State, dispatch
-from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Lock, Thread
 
 from app.classifier_runtime import ClassifierRuntimeSnapshot
-from app.process_control import APPLICATION_CONTEXT, initialize_worker
-from app.review_runtime import ISSUE_CODES, ReviewRuntimeSnapshot
+from app.model_catalogue import safe_identity
+from app.review_runtime import ISSUE_CODES, MAX_COUNT, ReviewRuntimeSnapshot
 
-logger = logging.getLogger(__name__)
-CONTROL_RPC_TIMEOUT = 2.0
-CONTROL_KILL_TIMEOUT = 1.0
-MANAGER_TERM_TIMEOUT = 1.0
-
-
-def _diagnostic_control(operation, address, authkey, store, generation):
-    """Disposable spawn child owns every potentially blocking transport step."""
-    initialize_worker('diagnostics-control')
-    if operation == 'stop':
-        store.stop(generation)
-    elif operation == 'begin':
-        store.begin(generation)
-    else:
-        # Match BaseManager's shutdown protocol, but never run its unbounded
-        # Client/authentication/dispatch in the supervisor. dispatch is a
-        # CPython implementation API tested on both supported interpreters.
-        with Client(address, authkey=authkey) as connection:
-            dispatch(connection, None, 'shutdown')
-
-
-def _bounded_control(operation, manager, store=None, generation=None):
-    process = APPLICATION_CONTEXT.Process(
-        target=_diagnostic_control,
-        args=(operation, manager.address, bytes(manager._authkey), store, generation))
-    try:
-        process.start()
-        process.join(timeout=CONTROL_RPC_TIMEOUT)
-        if process.exitcode is None:
-            logger.warning('Diagnostics %s exceeded its %.1f-second RPC deadline',
-                           operation, CONTROL_RPC_TIMEOUT)
-            process.kill()
-            process.join(timeout=CONTROL_KILL_TIMEOUT)
-        if process.exitcode is None:
-            raise RuntimeError('Diagnostics control child did not terminate; restart refused')
-        return process.exitcode == 0
-    finally:
-        # Also own partial startup and exceptions during join/observation.
-        if process.pid is not None:
-            if process.exitcode is None:
-                process.kill()
-                process.join(timeout=CONTROL_KILL_TIMEOUT)
-            if process.exitcode is None:
-                raise RuntimeError('Diagnostics control child remains unresolved')
-            process.close()
+SAMPLE_SECONDS = 0.5
+LEASE_NS = 2_500_000_000
+FRAME_BYTES = 32 * 1024
+SUBSCRIPTIONS = {'unknown', 'pending', 'subscribed', 'failed'}
+CONNECTIONS = {'unknown', 'starting', 'subscribing', 'connected', 'reconnecting', 'disconnected', 'stopped'}
+DISCONNECTS = {'expected_disconnect', 'unexpected_disconnect'}
+REASONS = DISCONNECTS | {
+    'worker_not_started', 'worker_stopped', 'auth_rejected', 'connection_rejected',
+    'subscription_rejected', 'diagnostics_unavailable', 'diagnostics_stale',
+}
 
 
 def _now():
@@ -132,65 +74,46 @@ def _wire_code(reason):
     return value if type(value) is int and 0 <= value <= 255 else None
 
 
-class _RuntimeStore:
-    """Lives only in the explicitly owned manager, not in Flask or the worker."""
+def _starting(generation):
+    return MqttRuntimeSnapshot(
+        worker_generation=generation, connection_state='starting', is_current=True,
+        reason_code=None, updated_at=_now(), classifier=ClassifierRuntimeSnapshot(state='starting'),
+    )
 
-    def __init__(self):
+
+class MqttRuntimeWriter:
+    """MQTT-local reducer. Replace the immutable observation under a short lock."""
+
+    def __init__(self, generation):
+        self.generation = generation
         self._lock = Lock()
-        self._snapshot = MqttRuntimeSnapshot(updated_at=_now())
+        self._snapshot = _starting(generation)
 
     def read(self):
         with self._lock:
             return self._snapshot
 
-    def begin(self, generation=None):
+    def record_classifier(self, classifier):
         with self._lock:
-            if generation is None:
-                generation = uuid.uuid4().hex
-            self._snapshot = MqttRuntimeSnapshot(
-                worker_generation=generation, connection_state="starting",
-                reason_code=None, updated_at=_now(), is_current=True,
-                classifier=ClassifierRuntimeSnapshot(state="starting"),
-            )
-            return generation
-
-    def stop(self, generation):
-        with self._lock:
-            if self._snapshot.worker_generation == generation:
-                self._snapshot = replace(
-                    self._snapshot, connection_state="stopped",
-                    subscription_state="unknown", reason_code="worker_stopped",
-                    is_current=False, updated_at=_now(),
-                    classifier=ClassifierRuntimeSnapshot(state="stopped"),
-                    review_subscription_state='unknown',
-                    reviews=replace(self._snapshot.reviews, worker_state='stopped'),
-                )
-
-    def record_classifier(self, generation, classifier):
-        with self._lock:
-            if (self._snapshot.worker_generation == generation and self._snapshot.is_current
-                    and isinstance(classifier, ClassifierRuntimeSnapshot)):
+            if isinstance(classifier, ClassifierRuntimeSnapshot):
                 self._snapshot = replace(self._snapshot, classifier=classifier, updated_at=_now())
 
-    def record_reviews(self, generation, snapshot):
+    def record_reviews(self, snapshot):
         with self._lock:
-            if (self._snapshot.worker_generation == generation and self._snapshot.is_current
-                    and isinstance(snapshot, ReviewRuntimeSnapshot) and snapshot.valid()):
+            if isinstance(snapshot, ReviewRuntimeSnapshot) and snapshot.valid():
                 self._snapshot = replace(self._snapshot, reviews=snapshot, updated_at=_now())
 
-    def review_issue(self, generation, code):
+    def review_issue(self, code):
         with self._lock:
-            if (self._snapshot.worker_generation == generation and self._snapshot.is_current
-                    and code in ISSUE_CODES):
+            if code in ISSUE_CODES:
                 self._snapshot = replace(self._snapshot, review_last_issue=code,
-                                         review_issue_count=min(self._snapshot.review_issue_count + 1, 2147483647),
+                                         review_issue_count=min(self._snapshot.review_issue_count + 1, MAX_COUNT),
                                          updated_at=_now())
 
-    def record(self, generation, action, wire_code):
+    def record(self, action, reason=None):
+        wire_code = _wire_code(reason)
         with self._lock:
             state = self._snapshot
-            if state.worker_generation != generation or not state.is_current:
-                return
             now = _now()
             changes = {"updated_at": now}
             if action == "started":
@@ -239,146 +162,234 @@ class _RuntimeStore:
             self._snapshot = replace(state, **changes)
 
 
-class _RuntimeManager(BaseManager):
-    pass
+def get_mqtt_runtime_status(reader):
+    return MqttRuntimeSnapshot() if reader is None else reader.read()
 
 
-_RuntimeManager.register("MqttRuntimeStore", _RuntimeStore)
+def _bounded_text(value, limit):
+    return (type(value) is str and 0 < len(value) <= limit
+            and not any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in value))
+
+
+def _utc_timestamp(value):
+    return (_bounded_text(value, 40) and datetime.fromisoformat(value).tzinfo == UTC)
+
+
+WIRE_FIELDS = {dto: {item.name for item in fields(dto)} for dto in (
+    MqttRuntimeSnapshot, ClassifierRuntimeSnapshot, ReviewRuntimeSnapshot,
+)}
+
+
+def _snapshot(data):
+    def shape(value, dto):
+        if type(value) is not dict or value.keys() != WIRE_FIELDS[dto]:
+            raise ValueError('Invalid diagnostics fields')
+        return dto(**value)
+
+    state = shape(data, MqttRuntimeSnapshot)
+    classifier = shape(state.classifier, ClassifierRuntimeSnapshot)
+    reviews = shape(state.reviews, ReviewRuntimeSnapshot)
+    for name in ('model_id', 'model_version'):
+        if (value := getattr(classifier, name)) is not None:
+            safe_identity(value, name)
+    if not (
+        type(state.is_current) is bool
+        and (state.worker_generation is None or re.fullmatch('[0-9a-f]{32}', state.worker_generation))
+        and state.connection_state in CONNECTIONS
+        and state.subscription_state in SUBSCRIPTIONS
+        and state.review_subscription_state in SUBSCRIPTIONS
+        and state.reason_code in REASONS | {None}
+        and state.last_disconnect_reason in DISCONNECTS | {None}
+        and (state.last_disconnect_code is None or
+             type(state.last_disconnect_code) is int and 0 <= state.last_disconnect_code <= 255)
+        and type(state.review_issue_count) is int and 0 <= state.review_issue_count <= MAX_COUNT
+        and state.review_last_issue in ISSUE_CODES | {None}
+        and classifier.state in {'unknown', 'starting', 'ready', 'failed', 'stopped'}
+        and (classifier.path is None or
+             _bounded_text(classifier.path, 4096) and classifier.path.startswith('/'))
+        and (classifier.sha256 is None or re.fullmatch('[0-9a-f]{64}', classifier.sha256))
+        and all(value is None or _utc_timestamp(value) for value in (
+            state.worker_started_at, state.last_connected_at, state.last_disconnected_at,
+            state.last_event_message_at, state.updated_at, state.last_review_message_at, classifier.loaded_at))
+        and reviews.valid()
+    ):
+        raise ValueError('Invalid diagnostics value')
+    return replace(state, classifier=classifier, reviews=reviews)
+
+
+def _send(endpoint, frame):
+    try:
+        payload = json.dumps(frame, separators=(',', ':'), ensure_ascii=False).encode()
+        if len(payload) <= FRAME_BYTES:
+            endpoint.send(payload)
+    except (OSError, UnicodeError, ValueError):
+        pass
+
+
+def _receive(endpoint, *, relay):
+    packet = endpoint.recv(FRAME_BYTES + 1)
+    if not packet:
+        raise EOFError
+    if len(packet) > FRAME_BYTES:
+        return None
+    try:
+        # A list gives these two fixed packet shapes without optional fields.
+        frame = json.loads(packet.decode('utf-8'), object_pairs_hook=_unique_fields)
+        if type(frame) is not list or len(frame) != (3 if relay else 2):
+            return None
+        now = time.monotonic_ns()
+        if relay:
+            sample, sent, payload = frame
+        else:
+            sample, payload = frame
+            sent = now
+        if type(sent) is not int or not 0 < sent <= now:
+            return None
+        if not ((relay and sample is None) or type(sample) is int and 0 < sample <= sent):
+            return None
+        return sample, sent, _snapshot(payload)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate diagnostics field')
+    return result
+
+
+def _withdraw(state, reason):
+    stopped = reason == 'worker_stopped'
+    return replace(state, is_current=False, reason_code=reason,
+                   connection_state='stopped' if stopped else 'unknown',
+                   subscription_state='unknown', review_subscription_state='unknown',
+                   classifier=ClassifierRuntimeSnapshot(state='stopped' if stopped else 'unknown'),
+                   reviews=replace(state.reviews, worker_state='stopped' if stopped else 'unknown'))
+
+
+def publish_mqtt(endpoint, writer, stop):
+    endpoint.setblocking(False)
+    while not stop.is_set():
+        sample = time.monotonic_ns()
+        _send(endpoint, [sample, asdict(writer.read())])
+        stop.wait(SAMPLE_SECONDS)
 
 
 class MqttRuntimeReader:
-    def __init__(self, store):
-        self._store = store
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self._lock = Lock()
+        self._latest = None
+        self._receiver = Thread(target=self._receive, name='wamf-mqtt-view', daemon=True)
+        self._receiver.start()
 
-
-def get_mqtt_runtime_status(reader):
-    """Return an immutable safe copy; no broker request or timestamp inference."""
-    if reader is None:
-        return MqttRuntimeSnapshot()
-    try:
-        return reader._store.read()
-    except (EOFError, OSError, RuntimeError, AttributeError, TypeError, ValueError, ProcessError):
-        return MqttRuntimeSnapshot(reason_code="diagnostics_unavailable")
-
-
-class MqttRuntimeWriter(MqttRuntimeReader):
-    def __init__(self, store, generation):
-        super().__init__(store)
-        self.generation = generation
-
-    def record(self, action, reason=None):
+    def _receive(self):
         try:
-            self._store.record(self.generation, action, _wire_code(reason))
-        except (EOFError, OSError, RuntimeError, AttributeError, TypeError, ValueError, ProcessError):
-            return  # Observations must never change production processing.
+            while True:
+                frame = _receive(self.endpoint, relay=True)
+                if frame is not None and time.monotonic_ns() - frame[1] <= LEASE_NS:
+                    with self._lock:
+                        self._latest = frame
+        except (EOFError, OSError):
+            with self._lock:
+                self._latest = None
 
-    def record_classifier(self, classifier):
-        try:
-            self._store.record_classifier(self.generation, classifier)
-        except (EOFError, OSError, RuntimeError):
-            return  # Diagnostic transport failure must not interrupt inference.
+    def read(self):
+        with self._lock:
+            frame = self._latest
+        now = time.monotonic_ns()
+        if frame is None or now - frame[1] > LEASE_NS:
+            return MqttRuntimeSnapshot(reason_code='diagnostics_unavailable')
+        sample, _, state = frame
+        if state.is_current and sample is not None and now - sample > LEASE_NS:
+            return _withdraw(state, 'diagnostics_stale')
+        return state
 
-    def record_reviews(self, snapshot):
+    def close(self):
         try:
-            self._store.record_reviews(self.generation, snapshot)
-        except (EOFError, OSError, RuntimeError, AttributeError, TypeError, ValueError, ProcessError):
-            return
-
-    def review_issue(self, code):
-        try:
-            self._store.review_issue(self.generation, code)
-        except (EOFError, OSError, RuntimeError, AttributeError, TypeError, ValueError, ProcessError):
-            return
+            self.endpoint.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._receiver.join(timeout=1)
+        self.endpoint.close()
+        if self._receiver.is_alive():
+            raise RuntimeError('MQTT diagnostic reader did not stop')
 
 
 class MqttRuntimeDiagnostics:
-    """Parent-only owner. Pass reader/writer handles explicitly to children."""
+    """Core owns the source generation, latest observation and outgoing view."""
 
     def __init__(self):
-        self._owner_pid = os.getpid()
-        self._closed = False
-        # Own the socket directory in the supervisor so forced termination
-        # cannot strand the manager's listener pathname or temporary directory.
-        self._directory = TemporaryDirectory(prefix='wamf-diagnostics-')
-        self._manager = _RuntimeManager(
-            address=os.path.join(self._directory.name, 'manager.sock'),
-            ctx=APPLICATION_CONTEXT, shutdown_timeout=1.0)
+        self.view = MqttRuntimeSnapshot()
+        self.source = self.sink = self.sample = None
+        self.generation = None
+        self.first_deadline = None
+
+    def web_channel(self):
         try:
-            self._manager.start(initializer=initialize_worker, initargs=('diagnostics',))
-            self._store = self._manager.MqttRuntimeStore()
-        except Exception:
-            self.close()
-            raise
-        self.reader = MqttRuntimeReader(self._store)
+            self.sink, peer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        except OSError:
+            return None
+        self.sink.setblocking(False)
+        self.publish()
+        return peer
 
     def begin_worker(self):
-        self._assert_owner()
-        if self._closed:
-            raise RuntimeError('Diagnostics manager is closed')
-        # The supervisor chooses the observational generation; confirmation
-        # still occurs in the store. A stalled watchdog replacement must reach
-        # supervisor cleanup rather than blocking on a synchronous proxy RPC.
-        generation = uuid.uuid4().hex
-        if not _bounded_control('begin', self._manager, self._store, generation):
-            raise RuntimeError('Could not initialise diagnostics worker generation')
-        return MqttRuntimeWriter(self._store, generation)
+        self.generation = uuid.uuid4().hex
+        self.sample = None
+        self.view = _starting(self.generation)
+        self.first_deadline = time.monotonic_ns() + LEASE_NS
+        try:
+            self.source, peer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        except OSError:
+            return self.generation, None
+        self.source.setblocking(False)
+        return self.generation, peer
 
-    def _assert_owner(self):
-        if os.getpid() != self._owner_pid:
-            raise RuntimeError('Only the diagnostics owner may control its manager')
+    def stop_worker(self):
+        self._close_source()
+        self.sample = None
+        self.view = replace(_withdraw(self.view, 'worker_stopped'), updated_at=_now())
+        self.publish()
 
-    def stop_worker(self, writer):
-        self._assert_owner()
-        if self._closed:
+    def _close_source(self):
+        if self.source is not None:
+            self.source.close()
+            self.source = None
+
+    def poll(self):
+        if self.source is not None:
+            for _ in range(8):
+                try:
+                    frame = _receive(self.source, relay=False)
+                except BlockingIOError:
+                    break
+                except (EOFError, OSError):
+                    self._close_source()
+                    break
+                if frame is not None:
+                    sample, received, state = frame
+                    if (received - sample <= LEASE_NS and state.worker_generation == self.generation
+                            and state.is_current and state.connection_state not in {'unknown', 'stopped'}):
+                        self.sample, self.view = sample, state
+        self.publish()
+
+    def publish(self):
+        if self.sink is None:
             return
-        if not _bounded_control('stop', self._manager, self._store, writer.generation):
-            logger.warning('Could not withdraw diagnostics worker generation')
+        now = time.monotonic_ns()
+        state = self.view
+        if state.is_current and self.source is None:
+            state = _withdraw(state, 'diagnostics_unavailable')
+        elif state.is_current:
+            if self.sample is None and now > self.first_deadline:
+                state = _withdraw(state, 'diagnostics_unavailable')
+            elif self.sample is not None and now - self.sample > LEASE_NS:
+                state = _withdraw(state, 'diagnostics_stale')
+        _send(self.sink, [self.sample, now, asdict(state)])
 
     def close(self):
-        self._assert_owner()
-        if self._closed:
-            return
-        # BaseManager exposes no public Process handle or bounded shutdown RPC.
-        # Isolate its stable CPython ownership/finalizer state here. Never use
-        # numeric PIDs to signal or reap: Process enforces creator ownership.
-        process = getattr(self._manager, '_process', None)
-        shutdown = getattr(self._manager, 'shutdown', None)
-        if shutdown is not None:
-            shutdown.cancel()
-        self._manager._state.value = State.SHUTDOWN
-        if process is None or process.pid is None:
-            self._directory.cleanup()
-            self._closed = True
-            return
-        errors = []
-
-        def attempt(operation, action):
-            try:
-                return action()
-            except Exception as error:
-                logger.exception('Diagnostics manager cleanup failed: %s', operation)
-                errors.append(error)
-
-        if process.exitcode is None:
-            graceful = attempt('shutdown control', lambda: _bounded_control('shutdown', self._manager))
-            if not graceful:
-                logger.warning('Graceful diagnostics manager shutdown failed')
-            attempt('graceful join', lambda: process.join(timeout=MANAGER_TERM_TIMEOUT))
-            if process.exitcode is None:
-                logger.warning('Terminating unresponsive owned diagnostics manager')
-                attempt('terminate', process.terminate)
-                attempt('terminate join', lambda: process.join(timeout=MANAGER_TERM_TIMEOUT))
-            if process.exitcode is None:
-                logger.warning('Killing unresponsive owned diagnostics manager')
-                attempt('kill', process.kill)
-                attempt('kill join', lambda: process.join(timeout=MANAGER_TERM_TIMEOUT))
-        else:
-            attempt('reap', lambda: process.join(timeout=0))
-        if process.exitcode is None:
-            errors.append(RuntimeError('Diagnostics manager did not terminate; restart refused'))
-        else:
-            attempt('socket directory removal', self._directory.cleanup)
-            self._closed = not errors
-        if errors:
-            raise RuntimeError('Diagnostics manager cleanup failed; restart refused') from ExceptionGroup(
-                'Diagnostics cleanup failures', errors)
+        self._close_source()
+        if self.sink is not None:
+            self.sink.close()

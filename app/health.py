@@ -240,7 +240,7 @@ def health_monitor_loop(stop_event=None, *, mqtt_runtime_status=None):
             break
 
 
-def start_health_monitor(*, mqtt_runtime_status=None):
+def start_health_monitor(*, mqtt_runtime_status=None, stop_event=None):
     """Start the Flask process health monitor exactly once."""
     global _health_monitor_thread
 
@@ -252,6 +252,7 @@ def start_health_monitor(*, mqtt_runtime_status=None):
             target=health_monitor_loop,
             name="wamf-health-monitor",
             daemon=True,
+            **({'args': (stop_event,)} if stop_event is not None else {}),
             **({'kwargs': {'mqtt_runtime_status': mqtt_runtime_status}}
                if mqtt_runtime_status is not None else {}),
         )

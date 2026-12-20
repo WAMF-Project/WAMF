@@ -1,4 +1,4 @@
-PYTHON := .venv312/bin/python
+PYTHON := .venv314/bin/python
 SERVICE := wamf.service
 RUFF ?= ruff
 

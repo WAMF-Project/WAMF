@@ -5,12 +5,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
 from app import bootstrap, health
+from tests.worker_subprocess import mock_worker_start
 
 
 @pytest.fixture(autouse=True)
@@ -26,17 +28,15 @@ def configured():
     }
 
 
-@pytest.mark.parametrize('config,targets', [({}, ['run_webui']), (configured(), ['run_webui', 'run_mqtt_client'])])
+@pytest.mark.parametrize('config,targets', [({}, ['webui']), (configured(), ['webui', 'mqtt'])])
 @pytest.mark.usefixtures('standalone_startup_storage')
 def test_startup_selects_only_required_workers(config, targets, monkeypatch, caplog):
     import speciesid
     monkeypatch.setattr(speciesid, 'config', config)
-    child = MagicMock()
-    child.is_alive.return_value = False
-    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', return_value=child) as process:
+    process = MagicMock(side_effect=lambda *a, **k: MagicMock(poll=lambda: 0, wait=lambda **kw: 0, returncode=0))
+    with patch('speciesid.load_config'), patch('speciesid.ensure_schema'), patch('speciesid.log_system_event'), mock_worker_start(process):
         speciesid.main()
-    assert [call.kwargs['target'].__name__ for call in process.call_args_list] == targets
-    assert child.start.call_count == len(targets)
+    assert [call.args[0] for call in process.call_args_list] == targets
     if len(targets) == 1:
         assert 'setup/configuration required' in caplog.text
         assert 'MQTT/classification worker is disabled' in caplog.text
@@ -45,14 +45,18 @@ def test_startup_selects_only_required_workers(config, targets, monkeypatch, cap
 @pytest.mark.usefixtures('standalone_startup_storage')
 def test_web_initialization_failure_is_reported_and_stops_supervisor(monkeypatch, caplog):
     import speciesid
+    from app import process_control
+
     monkeypatch.setattr(speciesid, 'config', {})
-    child = MagicMock(pid=123, exitcode=1)
-    child.is_alive.return_value = False
+    child = MagicMock(pid=123, returncode=1, poll=lambda: 1)
+    clock = SimpleNamespace(monotonic=MagicMock(side_effect=(100, 102, 102)))
+    monkeypatch.setattr(process_control, 'time', clock)
     with (patch('speciesid.load_config'), patch('speciesid.ensure_schema'),
-          patch('speciesid.log_system_event'), patch('speciesid.create_worker_process', return_value=child)):
+          patch('speciesid.log_system_event'), mock_worker_start(MagicMock(return_value=child))):
         assert speciesid.main() == 1
     assert 'Web worker exited unexpectedly (code=1)' in caplog.text
-    child.join.assert_called_once_with(timeout=10)
+    child.wait.assert_called_once_with(timeout=speciesid.WEBUI_SHUTDOWN_GRACE_SECONDS - 2)
+    child.kill.assert_not_called()
 
 
 @pytest.mark.parametrize('config,expected', [({}, 'setup_required'), (configured(), 'degraded')])
@@ -115,6 +119,9 @@ def test_fresh_native_start_serves_admin_then_accepts_configuration(tmp_path):
         shutil.copytree(bootstrap.REPO_ROOT / directory, root / directory, ignore=shutil.ignore_patterns('__pycache__'))
     (root / 'config').mkdir()
     shutil.copy2(Path(__file__).with_name('lifecycle_children.py'), root / 'lifecycle_fixture.py')
+    (root / 'tests').mkdir()
+    for filename in ('__init__.py', 'worker_subprocess.py'):
+        shutil.copy2(Path(__file__).with_name(filename), root / 'tests' / filename)
     for name in ('speciesid.py', 'webui.py', 'wamf_paths.py', 'version.py', 'birdnames.db', 'config/config.yml.example'):
         shutil.copy2(bootstrap.REPO_ROOT / name, root / name)
     env = {key: value for key, value in os.environ.items() if key not in ('WHOSATMYFEEDER_CONFIG', 'WAMF_SECRET_KEY', 'PYTHONPATH')}
@@ -140,3 +147,84 @@ def test_fresh_native_start_serves_admin_then_accepts_configuration(tmp_path):
     assert 'NORMAL_WORKERS_VERIFIED' in third.stdout
     assert 'temporary admin password:' not in third.stdout
     assert 'MQTT/classification worker is disabled' not in third.stderr
+
+
+def test_real_native_listener_and_authenticated_session_survive_same_pid_restart(tmp_path):
+    import http.client
+    import json
+    import signal
+    import socket
+    import time
+    from urllib.parse import urlencode
+
+    from werkzeug.security import generate_password_hash
+
+    root = tmp_path / 'isolated-native'
+    root.mkdir()
+    for directory in ('app', 'routes', 'templates', 'static', 'integrations'):
+        shutil.copytree(bootstrap.REPO_ROOT / directory, root / directory, ignore=shutil.ignore_patterns('__pycache__'))
+    for name in ('speciesid.py', 'webui.py', 'wamf_paths.py', 'version.py', 'birdnames.db'):
+        shutil.copy2(bootstrap.REPO_ROOT / name, root / name)
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        port = reserved.getsockname()[1]
+    password = 'test-password-for-native-listener'
+    (root / 'config.yml').write_text(yaml.safe_dump({
+        'admin': {'auth_enabled': True, 'password_hash': generate_password_hash(
+            password, method='pbkdf2:sha256:600000'), 'session_secret': 'different-persisted-test-key'},
+        'webui': {'host': '127.0.0.1', 'port': port},
+    }) + 'local_metadata:\n  installed_on: 2026-12-20\n  padding: ' + 'x' * (1024 * 1024) + '\n')
+    env = dict(os.environ, WHOSATMYFEEDER_CONFIG='config.yml', WAMF_SECRET_KEY='native-env-test-key')
+    log = tmp_path / 'native.log'
+    with log.open('wb') as output:
+        process = subprocess.Popen([sys.executable, '-B', 'speciesid.py'], cwd=root, env=env,
+                                   start_new_session=True, stdout=output, stderr=output)
+
+    def request(path, *, cookie='', form=None):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
+        try:
+            conn.request('GET' if form is None else 'POST', path, body=form,
+                         headers={'Cookie': cookie, 'Content-Type': 'application/x-www-form-urlencoded'})
+            response = conn.getresponse()
+            return response.status, response.read(), response.getheader('Set-Cookie')
+        finally:
+            conn.close()
+
+    def wait_for(path, predicate, *, cookie=''):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            assert process.poll() is None, log.read_text()
+            try:
+                status, body, _ = request(path, cookie=cookie)
+                if predicate(status, body):
+                    return body
+            except OSError:
+                pass
+            time.sleep(.05)
+        pytest.fail(f'Expected response from {path}: {log.read_text()}')
+
+    try:
+        wait_for('/login', lambda status, _: status == 200)
+        assert request('/admin/config/restart-status')[0] == 302
+        status, _, cookie = request('/login', form=urlencode({'password': password}))
+        assert status == 302 and cookie
+        cookie = cookie.split(';', 1)[0]
+        status_path = '/admin/config/restart-status'
+        original = json.loads(wait_for(status_path, lambda status, _: status == 200, cookie=cookie))
+        (root / 'secrets.yml').write_text(yaml.safe_dump({
+            'secrets_version': 1, 'admin': {
+                'password_hash': generate_password_hash(password, method='pbkdf2:sha256:600000'),
+                'session_secret': 'updated-persisted-test-key',
+            },
+        }))
+        process.send_signal(signal.SIGUSR1)
+        replacement = wait_for(status_path, lambda status, body: status == 200 and json.loads(body) != original,
+                               cookie=cookie)
+        assert json.loads(replacement)['instance_id'] != original['instance_id']
+        process.terminate()
+        assert process.wait(timeout=12) == 0, log.read_text()
+        assert log.read_text().count('re-executing WAMF') == 1
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)

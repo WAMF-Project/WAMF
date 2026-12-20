@@ -1,8 +1,11 @@
 """Bounded payload validation and short, transaction-owned metadata ingestion."""
 
+import errno
 import json
 import math
-from contextlib import contextmanager
+import sqlite3
+from contextlib import contextmanager, suppress
+from enum import StrEnum, auto
 
 from app import review_repository as repository
 from app.db import connect_db
@@ -15,6 +18,48 @@ MAX_MEMBERS = 4096
 
 class ReviewInputError(ValueError):
     """A malformed payload, with no remote text in its diagnostic."""
+
+
+class _WriteStage(StrEnum):
+    CONNECT = auto()
+    CONNECTION_SETUP = auto()
+    BEGIN = auto()
+    SQL = auto()
+    COMMIT = auto()
+    ROLLBACK = auto()
+    CLOSE_BEFORE_COMMIT = auto()
+    CLOSE_AFTER_COMMIT = auto()
+
+
+def write_failure_details(error):
+    """Describe a callback failure without including exception messages or arguments."""
+    context = getattr(error, '_review_write_context', None)
+    stage, identity = context if type(context) is tuple and len(context) == 2 else (None, None)
+    exception = type(error).__name__
+    if not (len(exception) <= 80 and exception.isascii() and exception.isidentifier()):
+        exception = 'unknown'
+    details = [f'exception={exception}',
+               f'stage={stage if type(stage) is _WriteStage else "unknown"}']
+    if type(identity) is str and valid_identifier(identity):
+        details.append(f'id={identity}')
+    if isinstance(error, sqlite3.Error):
+        code = getattr(error, 'sqlite_errorcode', None)
+        name = getattr(error, 'sqlite_errorname', None)
+        if type(code) is int and 0 <= code <= 0x7fffffff:
+            details.append(f'sqlite_errorcode={code}')
+            if (type(name) is str and len(name) <= 64 and name.startswith('SQLITE_')
+                    and name.isascii() and name.isidentifier()
+                    and getattr(sqlite3, name, None) == code):
+                details.append(f'sqlite_errorname={name}')
+            if (code & 0xff) == sqlite3.SQLITE_BUSY:
+                details.append('detail=database_busy')
+            elif (code & 0xff) == sqlite3.SQLITE_LOCKED:
+                details.append('detail=database_locked')
+    elif isinstance(error, OSError):
+        number = error.errno
+        if type(number) is int and number in errno.errorcode:
+            details.append(f'errno={number} ({errno.errorcode[number]})')
+    return ' '.join(details)
 
 
 def identifier(value, *, allow_dot_segments=True):
@@ -93,18 +138,38 @@ def normalize_event(value, *, ended=False):
 
 
 @contextmanager
-def metadata_connection(path, *, callback=False):
-    conn = connect_db(path, row_factory=False)
+def metadata_connection(path, *, callback=False, diagnostic_id=None):
+    stage = _WriteStage.CONNECT
+    committed = False
     try:
-        conn.execute(f'PRAGMA busy_timeout={50 if callback else 250}')
-        conn.execute('BEGIN IMMEDIATE')
-        yield conn
-        conn.commit()
-    except BaseException:
-        conn.rollback()
+        conn = connect_db(path, row_factory=False)
+        try:
+            stage = _WriteStage.CONNECTION_SETUP
+            conn.execute(f'PRAGMA busy_timeout={50 if callback else 250}')
+            stage = _WriteStage.BEGIN
+            conn.execute('BEGIN IMMEDIATE')
+            stage = _WriteStage.SQL
+            yield conn
+            stage = _WriteStage.COMMIT
+            conn.commit()
+            committed = True
+        except BaseException:
+            failed_stage = stage
+            stage = _WriteStage.ROLLBACK
+            conn.rollback()
+            stage = failed_stage
+            raise
+        finally:
+            # Successful cleanup leaves the earlier failure stage intact.
+            previous_stage = stage
+            stage = _WriteStage.CLOSE_AFTER_COMMIT if committed else _WriteStage.CLOSE_BEFORE_COMMIT
+            conn.close()
+            stage = previous_stage
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        if diagnostic_id is not None:
+            with suppress(Exception):
+                error._review_write_context = (stage, diagnostic_id)
         raise
-    finally:
-        conn.close()
 
 
 def apply_review(conn, review, *, now, from_api=False):
@@ -168,7 +233,7 @@ def ingest_review(path, payload, cameras, *, now):
     review = normalize_review(envelope['after'], ended=envelope['type'] == 'end')
     if review['camera_name'] not in cameras:
         return False, None
-    with metadata_connection(path, callback=True) as conn:
+    with metadata_connection(path, callback=True, diagnostic_id=review['review_id']) as conn:
         issue = apply_review(conn, review, now=now)
     return True, issue
 
@@ -178,7 +243,7 @@ def ingest_event(path, payload, cameras):
     event = normalize_event(envelope['after'], ended=envelope['type'] == 'end')
     if event['camera_name'] not in cameras or event['label'] != 'bird':
         return False
-    with metadata_connection(path, callback=True) as conn:
+    with metadata_connection(path, callback=True, diagnostic_id=event['event_id']) as conn:
         old = repository.get_event(conn, event['event_id'])
         row = repository.upsert_event(conn, **event)
         remember_hint(conn, event['event_id'], evidence_hint(envelope['after'], ended=envelope['type'] == 'end'))

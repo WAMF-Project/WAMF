@@ -76,13 +76,16 @@ def supervisor_harness(monkeypatch, candidate):
     diagnostics = MagicMock()
     monkeypatch.setattr(speciesid, 'MqttRuntimeDiagnostics', diagnostics)
     processes = []
-    def process(target, args):
-        child = MagicMock(pid=100 + len(processes))
-        child.is_alive.return_value = False
-        processes.append((target, args, child))
+    def process(role, cfg, database, **kwargs):
+        child = MagicMock(pid=100 + len(processes), returncode=0)
+        child.poll.return_value = 0
+        child.wait.return_value = 0
+        processes.append((role, cfg, database))
         return child
     factory = MagicMock(side_effect=process)
-    monkeypatch.setattr(speciesid, 'create_worker_process', factory)
+    monkeypatch.setattr(speciesid.WorkerSupervisor, 'start',
+                        lambda self, *args, **kwargs: factory(*args, **kwargs))
+    diagnostics.return_value.begin_worker.return_value = ('a' * 32, None)
     health = MagicMock()
     monkeypatch.setattr(speciesid, 'start_health_monitor', health)
     metadata = MagicMock()
@@ -115,18 +118,15 @@ def test_single_parent_barrier_closes_connection_before_event_and_children(tmp_p
         factory.assert_not_called()
         order.append('event')
     monkeypatch.setattr(speciesid, 'log_system_event', startup_event)
-    diagnostics.side_effect = lambda: order.append('diagnostics') or MagicMock()
+    diagnostics.side_effect = lambda: order.append('diagnostics') or diagnostics.return_value
     speciesid.main()
     assert order == ['event', 'diagnostics']
     migrations.assert_called_once_with(path)
     speciesid.load_runtime_config.assert_called_once_with()
-    assert [target for target, _, _ in processes] == [
-        speciesid.run_webui, speciesid.run_mqtt_client, speciesid.run_scheduler_child]
-    for _, args, _ in processes[:2]:
-        assert args[1]['storage']['database_path'] == str(path)
-        assert args[2] == path
-    scheduler_args = processes[2][1]
-    assert scheduler_args[0]['storage']['database_path'] == str(path)
+    assert [role for role, _, _ in processes] == ['webui', 'mqtt', 'retention']
+    for _, cfg, database in processes:
+        assert cfg['storage']['database_path'] == str(path)
+        assert database == path
     assert candidate == original
     health.assert_not_called()
     metadata.assert_not_called()
@@ -249,6 +249,7 @@ def _web_worker_check(candidate, path, send):
     import speciesid
     import webui
     from app import health, queries, system_events
+    from tests.worker_subprocess import mock_web_listener
 
     def monitor(**kwargs):
         assert speciesid.DBPATH == path
@@ -256,14 +257,14 @@ def _web_worker_check(candidate, path, send):
         with closing(db.connect_db(queries.DBPATH)) as conn:
             assert conn.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0] == 7
         send.send('health')
-    def serve(**kwargs):
+    def serve(*args):
         send.send('flask')
     with patch('speciesid.ensure_schema', side_effect=AssertionError('child migration')), \
          patch('webui.ensure_schema', side_effect=AssertionError('child migration')), \
          patch('speciesid.load_runtime_config', side_effect=AssertionError('child reload')), \
          patch('webui.load_runtime_config', side_effect=AssertionError('child reload')), \
          patch('speciesid.start_health_monitor', side_effect=monitor), \
-         patch.object(webui.app, 'run', side_effect=serve):
+         mock_web_listener(serve):
         speciesid.run_webui(None, candidate, path)
 
 

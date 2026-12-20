@@ -336,7 +336,7 @@ def run_scheduler_child(
                 "terminating scheduler child",
                 shutdown_grace_seconds,
             )
-            force_exit(0)
+            force_exit(1)
             return
 
         remaining = max(0, shutdown_deadline - time.monotonic())
@@ -347,7 +347,7 @@ def run_scheduler_child(
                 "grace; terminating scheduler child",
                 shutdown_grace_seconds,
             )
-            force_exit(0)
+            force_exit(1)
             return
         logger.info("Retention scheduler stopped")
     finally:

@@ -33,12 +33,13 @@ versioning for releases.
 - Added Admin Settings retention controls for global snapshot/clip defaults, cleanup and orphan handling, system-event retention, and automatic scheduling. Species overrides use cached Species Metadata for selection, match scientific names case-insensitively, and let snapshots and clips independently inherit their global defaults. Timezone suggestions support geographic zones and UTC while accepting any valid IANA zone.
 - Added an accessible, dismissible Settings save-confirmation toast that preserves the current section.
 - Added Frigate integration controls and monitored-camera health in Admin: a saved-settings API “Test connection” with safe, bounded probing and clear, sanitized outcomes; camera discovery and monitored-camera selection, preserving manually configured cameras when discovery fails or a camera is absent; and warnings for monitored cameras that are missing, disabled, or have detection disabled. Runtime health uses Frigate `/api/config` and `/api/stats`, with debounced handling of sustained capture/process failures so single transient samples do not mark cameras unavailable. Shared caching and freshness handling avoid repeated Frigate API probing during normal Admin requests, and service/API outages appear as a single Frigate service problem rather than marking every camera offline. System Health includes compact monitored-camera status, and inventory/runtime check timestamps use local time. Added browser and Python regression coverage for Frigate connection, discovery, Settings, and System Health flows.
-- Added developer Makefile targets for systemd service management, journal viewing, tests, and validation using `.venv312`.
+- Added developer Makefile targets for systemd service management, journal viewing, tests, and validation using `.venv314`.
 - Added Playwright browser QA tooling for authenticated Admin UI smoke testing across desktop, tablet, and mobile, with developer browser-testing documentation and ignored browser/session artifacts.
 
 ### Changed
 
-- Migrated the species classifier from the deprecated `tflite-support` runtime to LiteRT (`ai-edge-litert`), enabling WAMF to run natively on Python 3.12.
+- Migrated the species classifier from `tflite-support` to LiteRT (`ai-edge-litert`) and aligned native, Docker, and CI runtimes on standard CPython 3.14.11.
+- Moved Flask, MQTT/classification, and retention to direct-exec workers supervised by Core. Workers inherit the active configuration snapshot, and Admin restart re-executes Core after bounded worker shutdown.
 - Updated classifier model loading and inference while preserving the existing model, labels, confidence thresholds, and species-name database mappings.
 - Corrected classifier image preprocessing to resize Frigate object snapshots directly to the model's required 224×224 input instead of preserving aspect ratio with black letterboxing.
 - Replaced the legacy Home Assistant presentation with a shared responsive WAMF interface, desktop sidebar, and keyboard-accessible mobile navigation.
@@ -57,7 +58,7 @@ versioning for releases.
 - Removed unused OpenCV and obsolete Docker ffmpeg, libsm6, and libxext6 dependencies.
 - Updated Requests, Certifi, tzdata, LiteRT, Flask, Werkzeug, and Pillow, preserving existing PBKDF2 credential behavior and verifying classifier preprocessing and inference remained unchanged.
 - Updated pytest to address CVE-2025-71176.
-- Retained NumPy 1.26.4 for Kingfisher after reviewing NumPy 2.x compatibility, and confirmed protobuf was already current and compatible with LiteRT.
+- Updated the Kingfisher classifier baseline to NumPy 2.5.5 and LiteRT 2.4.1.
 
 ### Fixed
 

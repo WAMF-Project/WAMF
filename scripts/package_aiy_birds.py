@@ -1,6 +1,6 @@
 """Offline, reproducible packaging of the pinned Coral CPU bird classifier.
 
-Run with .venv312/bin/python scripts/package_aiy_birds.py UPSTREAM OUTPUT.
+Run with .venv314/bin/python scripts/package_aiy_birds.py UPSTREAM OUTPUT.
 No downloads, catalogue edits, installation or activation are performed.
 """
 

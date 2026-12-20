@@ -2,9 +2,10 @@ services:
   wamf:
     container_name: wamf
     restart: unless-stopped
+    stop_grace_period: 45s
     build:
       context: .
-    image: wamf:0.4.0
+    image: wamf:kingfisher-dev
     volumes:
       - ./config:/app/config
       - ./data:/app/data

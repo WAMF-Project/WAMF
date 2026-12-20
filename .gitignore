@@ -14,6 +14,8 @@ htmlcov/
 venv/
 .venv311/
 .venv312/
+/.venv314/
+/.venv314-runtime/
 .venv-test/
 
 # Config and secrets

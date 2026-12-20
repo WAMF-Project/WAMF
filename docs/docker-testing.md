@@ -1,5 +1,8 @@
 # Docker installation and testing
 
+Docker is the recommended deployment method. The image targets Linux/AMD64
+and uses standard CPython 3.14.11 on a digest-pinned Debian slim base.
+
 Run these commands from a WAMF checkout on the Docker host:
 
 ```bash
@@ -7,9 +10,38 @@ docker compose -f docker-compose.yml.example up -d --build
 docker compose -f docker-compose.yml.example logs -f
 ```
 
-The example Compose file builds this checkout. `docker-compose.yml` uses its
-configured registry image; that image must include these packaging changes before
-it can provide the same behaviour.
+The example Compose file builds this checkout. The registry-backed
+`docker-compose.yml` selects the published 0.4.3 release. Use the example to
+validate the Python 3.14 candidate until a release image includes these changes.
+
+The build uses the verified pip bootstrap to select pip 26.3 from
+`constraints-tooling.txt`, installs the production pins from binary wheels and
+runs `pip check`. It then uninstalls the installed pip distribution so the
+runtime container does not carry the installer or its vendored dependencies. pip
+remains a build and development tool; the image is not intended for runtime
+package installation. Python's bundled `ensurepip` wheel and the inherited
+base-image layers still contain the original packaging files, so uninstalling
+pip neither removes those layer bytes nor guarantees that every scanner finding
+disappears.
+
+The base already provides the C and C++ runtime libraries used by LiteRT. The
+build applies only the reviewed Debian security updates for `login.defs` and
+`passwd` from trixie-security, pinned to exact `1:4.17.5-0+deb13u1` versions
+using `--only-upgrade` and `--no-install-recommends`, and removes apt lists in
+the same layer. `--only-upgrade` prevents explicitly requested absent packages
+from being newly installed, and `--no-install-recommends` excludes recommended
+packages; APT may still install required dependencies when necessary.
+
+For the current hardened QA candidate, manual comparison of the complete
+installed Debian package inventories in the original and hardened images
+confirmed exactly two version changes with no additional packages installed,
+removed or upgraded: `login.defs` and `passwd` were each updated from
+`1:4.17.4-2` to `1:4.17.5-0+deb13u1`.
+
+Exact Debian pins must be refreshed with the base digest when trixie-security
+rotates the package versions or the build will fail because those versions are
+no longer available. Rebuild and rescan regularly rather than relying on
+runtime OS updates.
 
 Open `http://<docker-host>:7767/login`. On first startup WAMF creates missing
 configuration and generates a session secret and temporary admin password using
@@ -27,6 +59,19 @@ Save stores changes only. Restart and Save & Restart stop/join the workers and
 re-execute the parent; the browser waits for the new Admin UI instance. You can
 also edit the YAML manually. Optional API tokens and live view can be configured
 through the existing mechanisms. Bridge remains disabled by default.
+
+## Controlled shutdown
+
+Both Compose files allow 45 seconds for shutdown. When creating the container
+with `docker run`, add `--stop-timeout 45` before the image name. Recreate an
+existing container to apply the timeout while keeping its persistent mounts.
+
+Core gives Flask 30 seconds to finish requests and join its background workers,
+including a metadata worker that may be completing a 10-second network request.
+The MQTT and retention workers have 10 and 32 seconds respectively. These
+budgets share the same shutdown start time. Core then has up to five seconds
+to reap workers it had to kill. A blocked operation can still require forced
+termination and prevent Admin restart.
 
 ## Persistent directories
 

@@ -4,7 +4,9 @@ Tests for the MQTT new-species-ever notification feature.
 
 import inspect
 import json
+import signal
 import sqlite3
+import threading
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
@@ -313,20 +315,17 @@ def test_observation_commits_and_continues_after_bridge_timeout(monkeypatch):
         assert completed == [1, 2]
 
 
-def test_health_monitor_starts_in_flask_process():
-    speciesid.config = {"webui": {"host": "127.0.0.1", "port": 7766}}
+def test_health_monitor_starts_in_flask_process(monkeypatch):
+    from tests.worker_subprocess import mock_web_listener
 
-    with patch("speciesid.start_health_monitor") as mock_start, patch.object(
-        speciesid.app, "run"
-    ) as mock_run:
+    monkeypatch.setattr(speciesid, 'config', {"webui": {"host": "127.0.0.1", "port": 7766}})
+    monkeypatch.setattr('app.metadata_tasks.stop_metadata_worker', lambda: None)
+    serve = MagicMock()
+    with patch("speciesid.start_health_monitor") as monitor, mock_web_listener(serve):
         speciesid.run_webui()
-
-    mock_start.assert_called_once_with()
-    mock_run.assert_called_once_with(
-        debug=False,
-        host="127.0.0.1",
-        port=7766,
-    )
+    monitor.assert_called_once()
+    assert monitor.call_args.kwargs['stop_event'].is_set()
+    serve.assert_called_once_with(speciesid.app, '127.0.0.1', 7766)
 
 
 # ---------------------------------------------------------------------------
@@ -486,32 +485,123 @@ def test_set_sublabel_frigate_error_is_logged_and_suppressed(caplog):
 
 def test_webui_default_port_is_7767(monkeypatch):
     monkeypatch.setattr(speciesid, 'config', {})
-    with patch('speciesid.start_health_monitor'), patch.object(speciesid.app, 'run') as run:
+    from tests.worker_subprocess import mock_web_listener
+
+    monkeypatch.setattr('app.metadata_tasks.stop_metadata_worker', lambda: None)
+    serve = MagicMock()
+    with patch('speciesid.start_health_monitor'), mock_web_listener(serve):
         speciesid.run_webui()
-    run.assert_called_once_with(debug=False, host='0.0.0.0', port=7767)
+    serve.assert_called_once_with(speciesid.app, '0.0.0.0', 7767)
 
 
-def test_classifier_and_callbacks_ready_before_mqtt_connect(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
+def test_mqtt_connect_precedes_classifier_and_review_startup(monkeypatch, tmp_path):
+    model = tmp_path / 'model.tflite'
+    model.write_bytes(b'synthetic model identity')
     monkeypatch.setattr(speciesid, 'config', {
-        'classification': {'model': 'model.tflite'},
-        'mqtt': {'host': 'localhost'},
+        'classification': {'model': str(model)},
+        'mqtt': {
+            'host': 'localhost',
+            'authentication': {'enabled': True, 'username': 'test-user', 'password': 'test-password'},
+            'tls': {'enabled': True, 'ca_certs': '/certs/test-ca.pem', 'insecure': False},
+        },
+        'frigate': {'camera': ['test-camera']},
     })
-    with patch('speciesid.initialize_classifier') as initialize, patch('speciesid.mqtt.Client') as factory:
+    monkeypatch.setattr(speciesid, 'DBPATH', tmp_path / 'test.db')
+    monkeypatch.setattr(speciesid, 'frigate_client', MagicMock())
+    writer = MagicMock()
+    with (patch('speciesid.initialize_classifier') as initialize,
+          patch('speciesid.mqtt.Client') as factory,
+          patch.object(speciesid.ReviewReconciler, '__enter__', autospec=True) as enter_review,
+          patch.object(speciesid.ReviewReconciler, '__exit__', autospec=True) as exit_review):
         client = factory.return_value
+        context = None
+
         def connected(*args):
-            initialize.assert_called_once()
+            nonlocal context
+            initialize.assert_not_called()
+            enter_review.assert_not_called()
             assert client.on_connect is speciesid.on_connect
             assert client.on_message is speciesid.on_message
             assert client.on_subscribe is speciesid.on_subscribe
             assert client.on_disconnect is speciesid.on_disconnect
+            context = client.user_data_set.call_args.args[0]
+            assert context.settings.host == 'localhost'
+            assert context.runtime is writer
+            client.username_pw_set.assert_called_once_with('test-user', 'test-password')
+            client.tls_set.assert_called_once_with(ca_certs='/certs/test-ca.pem')
+            client.tls_insecure_set.assert_called_once_with(False)
+
+        def start_review(reconciler):
+            initialize.assert_called_once_with(model)
+            loaded = writer.record_classifier.call_args.args[0]
+            assert loaded.state == 'ready'
+            assert reconciler.terminal_classifier.model_id == f'custom:sha256:{loaded.sha256}'
+            client.loop_forever.assert_not_called()
+            client.subscribe.assert_not_called()
+            return reconciler
+
+        def loop():
+            enter_review.assert_called_once_with(context.reconciler)
+            exit_review.assert_not_called()
+
         client.connect.side_effect = connected
-        speciesid.run_mqtt_client()
+        enter_review.side_effect = start_review
+        client.loop_forever.side_effect = loop
+        speciesid.run_mqtt_client(writer)
         client.connect.assert_called_once_with('localhost', 1883)
         client.loop_forever.assert_called_once()
+        exit_review.assert_called_once_with(context.reconciler, None, None, None)
         assert factory.call_args.kwargs['callback_api_version'] is speciesid.mqtt.CallbackAPIVersion.VERSION2
         assert factory.call_args.kwargs['client_id'].startswith('birdspeciesid')
-        initialize.assert_called_once_with(speciesid.REPO_ROOT / 'model.tflite')
+
+
+@pytest.mark.parametrize('connection_fails', [True, False], ids=['connect-fails', 'classifier-fails'])
+def test_mqtt_startup_failure_unwinds_worker(monkeypatch, tmp_path, connection_fails):
+    monkeypatch.setattr(speciesid, 'config', {
+        'classification': {'model': str(tmp_path / 'model.tflite')},
+        'mqtt': {'host': 'fixture-broker'},
+        'frigate': {'camera': ['test-camera']},
+    })
+    monkeypatch.setattr(speciesid, 'DBPATH', tmp_path / 'test.db')
+    monkeypatch.setattr(speciesid, 'frigate_client', MagicMock())
+    client = MagicMock()
+    connect_error = ConnectionRefusedError('synthetic connection failure')
+    classifier_error = ValueError('synthetic classifier failure')
+    if connection_fails:
+        client.connect.side_effect = connect_error
+    writer, diagnostic = MagicMock(), MagicMock()
+    publishers = []
+
+    def publish(endpoint, runtime, stop):
+        publishers.append((threading.current_thread(), endpoint, runtime, stop))
+        stop.wait(timeout=2)
+
+    previous_term = signal.getsignal(signal.SIGTERM)
+    with (patch('speciesid.mqtt.Client', return_value=client),
+          patch('speciesid.initialize_classifier', side_effect=classifier_error) as initialize,
+          patch.object(speciesid.ReviewReconciler, '__init__',
+                       side_effect=AssertionError('review started during failed startup')) as review,
+          patch('speciesid.publish_mqtt', side_effect=publish),
+          pytest.raises((ConnectionRefusedError, ValueError)) as failure):
+        speciesid.run_mqtt_client(writer, diagnostic=diagnostic)
+
+    assert failure.value is (connect_error if connection_fails else classifier_error)
+    client.connect.assert_called_once_with('fixture-broker', 1883)
+    review.assert_not_called()
+    client.loop_forever.assert_not_called()
+    writer.record.assert_called_once_with('started')
+    if connection_fails:
+        initialize.assert_not_called()
+        client.socket.assert_not_called()
+        writer.record_classifier.assert_not_called()
+    else:
+        initialize.assert_called_once()
+        client.socket.return_value.close.assert_called_once_with()
+        assert writer.record_classifier.call_args.args[0].state == 'failed'
+    [(publisher, endpoint, runtime, stop)] = publishers
+    assert endpoint is diagnostic and runtime is writer
+    assert stop.is_set() and not publisher.is_alive()
+    assert signal.getsignal(signal.SIGTERM) is previous_term
 
 
 def test_runtime_ignores_legacy_aliases_beside_canonical_mqtt(monkeypatch):
@@ -649,12 +739,13 @@ def test_parent_initializes_config_and_schema_before_spawning_workers(monkeypatc
     })
     monkeypatch.setattr(speciesid, 'load_config', lambda: calls.append('config'))
     monkeypatch.setattr(speciesid, 'ensure_schema', lambda path: calls.append('schema'))
-    def process(**kwargs):
+    from tests.worker_subprocess import mock_worker_start
+
+    def process(*args, **kwargs):
         assert calls == ['config', 'schema']
-        child = MagicMock()
-        child.is_alive.return_value = False
-        return child
-    with patch('speciesid.create_worker_process', side_effect=process) as factory, patch('speciesid.log_system_event'):
+        return MagicMock(poll=lambda: 0, wait=lambda **kw: 0, returncode=0)
+    factory = MagicMock(side_effect=process)
+    with mock_worker_start(factory), patch('speciesid.log_system_event'):
         speciesid.main()
     assert factory.call_count == 2
 

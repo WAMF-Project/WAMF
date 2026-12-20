@@ -15,7 +15,7 @@ from app.model_catalogue import load_catalogue
 from app.model_install import InstallSnapshot, install_result
 from app.model_manager import build_model_manager
 from app.model_registry import artifact_path, resolve_classifier_model
-from app.mqtt_runtime import MqttRuntimeSnapshot, _RuntimeStore
+from app.mqtt_runtime import MqttRuntimeSnapshot, MqttRuntimeWriter
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = '/admin/config/models'
@@ -302,16 +302,13 @@ def test_worker_reports_only_successfully_loaded_identity(context, monkeypatch, 
     assert writer.record_classifier.call_args.args[0] == ClassifierRuntimeSnapshot(state='failed')
 
 
-def test_generation_changes_clear_loaded_identity_and_reject_late_writer():
-    store = _RuntimeStore()
-    old = store.begin()
+def test_new_local_writer_begins_without_predecessors_loaded_identity():
+    old = MqttRuntimeWriter('a' * 32)
     ready = ClassifierRuntimeSnapshot(state='ready', model_id='bird', model_version='bundled-1')
-    store.record_classifier(old, ready)
-    assert store.read().classifier == ready
-    store.stop(old)
-    assert not store.read().is_current and store.read().classifier.state == 'stopped'
-    current = store.begin()
-    store.record_classifier(old, ready)
-    assert store.read().classifier.state == 'starting'
-    store.record_classifier(current, ready)
-    assert store.read().classifier == ready
+    old.record_classifier(ready)
+    assert old.read().classifier == ready
+    current = MqttRuntimeWriter('b' * 32)
+    old.record_classifier(ready)
+    assert current.read().classifier.state == 'starting'
+    current.record_classifier(ready)
+    assert current.read().classifier == ready

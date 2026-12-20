@@ -1,192 +1,144 @@
-"""Fault-injection regressions for bounded, owned lifecycle cleanup."""
+"""Bounded subprocess cleanup and atomic restart scheduling."""
 
 import json
 import logging
 import os
 import signal
 import subprocess
-import sys
 import threading
-import time
-from pathlib import Path
+from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app import mqtt_runtime as runtime
 from app import process_control as control
-from app import process_helpers as helpers
-from tests.worker_subprocess import run_worker_scenario
-
-
-class BlockedStore(runtime._RuntimeStore):
-    def stop(self, generation):
-        while True:
-            time.sleep(.1)
-
-
-class BlockedManager(runtime._RuntimeManager):
-    pass
-
 
 logger = logging.getLogger(__name__)
 
 
-BlockedManager.register('MqttRuntimeStore', BlockedStore)
+def test_termination_failure_does_not_skip_other_workers():
+    broken, peer = MagicMock(pid=1), MagicMock(pid=2)
+    broken.terminate.side_effect = OSError('TERM failure')
+    broken.wait.side_effect = [subprocess.TimeoutExpired('worker', 0), -9]
+    peer.wait.return_value = 0
+    with pytest.raises(RuntimeError, match='restart refused'), control.WorkerSupervisor() as owner:
+        owner.children.update({broken: 0, peer: 10})
+        owner._request_shutdown(signal.SIGUSR1, None)
+    peer.terminate.assert_called_once()
+    peer.wait.assert_called_once()
+    broken.kill.assert_called_once()
+    assert len(broken.wait.call_args_list) == 2
 
 
-def manager_fault_scenario(mode):
-    factory = BlockedManager if mode == 'rpc' else runtime._RuntimeManager
-    with patch.object(runtime, '_RuntimeManager', factory):
-        owner = runtime.MqttRuntimeDiagnostics()
-    writer = owner.begin_worker()
-    process = owner._manager._process
-    descriptor = os.pidfd_open(process.pid)
-    stopped = False
-    try:
-        if mode == 'paused':
-            signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-            stopped = True
-        elif mode == 'dead':
-            process.kill()
-            process.join(timeout=2)
-        start = time.monotonic()
-        owner.stop_worker(writer)
-        withdrawn = time.monotonic() - start
-        if mode == 'paused':
-            start = time.monotonic()
-            with pytest.raises(RuntimeError, match='Could not initialise'):
-                owner.begin_worker()
-            assert time.monotonic() - start < 4
-        # Never read a paused manager from the controller merely to inspect it.
-        start = time.monotonic()
-        owner.close()
-        closed = time.monotonic() - start
-        assert withdrawn < 4, withdrawn
-        assert closed < 8, closed
-        assert process.exitcode is not None
-        assert not Path(f'/proc/{process.pid}').exists()
-        assert not Path(owner._directory.name).exists()
-        # Repeated close is a local no-op, including after forced termination.
-        owner.close()
-        with pytest.raises(RuntimeError, match='manager is closed'):
-            owner.begin_worker()
-        assert helpers.child_pids() <= {helpers.resource_tracker._resource_tracker._pid}
-        print(json.dumps({'mode': mode, 'stop_seconds': withdrawn,
-                          'close_seconds': closed, 'exitcode': process.exitcode}))
-    finally:
-        if process.is_alive():
-            if stopped:
-                signal.pidfd_send_signal(descriptor, signal.SIGCONT)
-            process.kill()
-        process.join(timeout=2)
-        os.close(descriptor)
-        owner.close()
+def test_wait_failure_still_reaps_other_workers():
+    broken, peer = MagicMock(pid=1), MagicMock(pid=2)
+    broken.wait.side_effect = [OSError('wait failed'), 0]
+    peer.wait.return_value = 0
+    with pytest.raises(RuntimeError, match='restart refused'), control.WorkerSupervisor() as owner:
+        owner.children.update({broken: 10, peer: 10})
+        owner._request_shutdown(signal.SIGUSR1, None)
+    broken.kill.assert_called_once()
+    peer.wait.assert_called_once()
 
 
-@pytest.mark.parametrize('mode', ['paused', 'rpc', 'dead'])
-def test_manager_fault_is_bounded_and_reaped(mode):
-    run_worker_scenario(manager_fault_scenario, mode, timeout=22)
+def test_launcher_passes_only_role_descriptors_and_keeps_signing_key_out_of_environment(monkeypatch):
+    owner = control.WorkerSupervisor()
+    monkeypatch.setenv('WAMF_SECRET_KEY', 'synthetic-signing-key')
+    monkeypatch.setenv('PYTHONPATH', '/untrusted')
+    monkeypatch.setenv('WHOSATMYFEEDER_CONFIG', 'synthetic.yml')
+    monkeypatch.setattr(owner, '_wait_for_web', lambda channel: None)
+    child = MagicMock(pid=1, wait=MagicMock(return_value=0))
+    with ExitStack() as resources, owner:
+        copies = []
+
+        def popen(*args, **options):
+            peer = resources.enter_context(os.fdopen(os.dup(options['pass_fds'][0]), 'rb'))
+            copies.append(peer)
+            return child
+
+        launch = resources.enter_context(patch.object(control.subprocess, 'Popen', side_effect=popen))
+        capability = owner.create_restart_capability()
+        restart_fd = capability.endpoint.fileno()
+        owner.start('webui', {'private': 'snapshot-only-value'}, '/synthetic.db')
+        invocation = launch.call_args.args[0]
+        options = launch.call_args.kwargs
+        assert invocation[4] == 'webui'
+        assert 'synthetic-signing-key' not in repr(invocation)
+        assert 'snapshot-only-value' not in repr(invocation)
+        assert 'WAMF_SECRET_KEY' not in options['env']
+        assert 'PYTHONPATH' not in options['env']
+        assert os.path.isabs(options['env']['WHOSATMYFEEDER_CONFIG'])
+        assert options['close_fds'] is True
+        assert len(options['pass_fds']) == 4
+        assert restart_fd == options['pass_fds'][-2]
+        assert int(invocation[-2]) == options['pass_fds'][-1]
+        payload = json.load(copies[0])
+        assert set(payload) == {'database', 'restart', 'core_pid', 'signing_key'}
+        assert payload['signing_key'] == 'synthetic-signing-key'
+        assert capability.endpoint.fileno() == -1
+        for index in (0, 2, 3):
+            with pytest.raises(OSError):
+                os.fstat(options['pass_fds'][index])
+    child.wait.assert_called_once()
 
 
-def test_manager_control_is_owner_only(monkeypatch):
-    owner = runtime.MqttRuntimeDiagnostics()
-    try:
-        with monkeypatch.context() as local:
-            local.setattr(owner, '_owner_pid', -1)
-            with pytest.raises(RuntimeError, match='Only the diagnostics owner'):
-                owner.close()
-            with pytest.raises(RuntimeError, match='Only the diagnostics owner'):
-                owner.stop_worker(MagicMock())
-    finally:
-        owner.close()
+@pytest.mark.parametrize('failure', ['prepare', 'stopping', 'creation', 'interruption',
+                                    'readiness', 'readiness-interruption'])
+def test_snapshot_is_closed_on_launch_failure(monkeypatch, failure):
+    from app import worker_config_snapshot as snapshots
 
+    owner = control.WorkerSupervisor()
+    child = MagicMock(wait=MagicMock(return_value=0))
+    descriptor = []
+    create = os.memfd_create
+    def create_snapshot(*args):
+        fd = create(*args)
+        descriptor.append(fd)
+        return fd
 
-@pytest.mark.parametrize('arguments', [
-    ['-c', 'import time;time.sleep(.2);raise SystemExit(7)',
-     'from multiprocessing.resource_tracker import main;main(123)'],
-    ['-c', 'import time;time.sleep(.2);raise SystemExit(7)', '-c',
-     'from multiprocessing.resource_tracker import main;main(123)'],
-])
-def test_tracker_marker_cannot_consume_unrelated_popen_status(arguments):
-    before = helpers.child_pids()
-    child = subprocess.Popen([sys.executable, *arguments])
-    try:
-        with pytest.raises(RuntimeError, match='Unresolved child'), helpers.helper_handoff(before):
-            pytest.fail('Unrelated child was granted helper identity')
-        assert helpers.HANDOFF_ENV not in os.environ
-        assert child.wait(timeout=3) == 7
-    finally:
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=3)
+    chmod = os.fchmod
+    def prepare(fd, mode):
+        if failure == 'prepare':
+            raise OSError('snapshot preparation failed')
+        chmod(fd, mode)
+        if failure == 'stopping':
+            owner._request_shutdown(signal.SIGTERM, None)
 
-
-def test_genuine_tracker_identity_and_pipe_are_required(monkeypatch):
-    helpers.resource_tracker.ensure_running()
-    tracker = helpers.resource_tracker._resource_tracker
-    assert helpers._owned_tracker(tracker._pid)
-    real_read_bytes = Path.read_bytes
-    command = Path(f'/proc/{tracker._pid}/cmdline')
-    for malformed in [b'python\0-c\0not-a-tracker\0',
-                      real_read_bytes(command) + b'extra\0',
-                      real_read_bytes(command).replace(b'main(', b'main(+')]:
-        with monkeypatch.context() as local:
-            local.setattr(Path, 'read_bytes', lambda p, malformed=malformed: malformed if p == command else real_read_bytes(p))
-            assert not helpers._owned_tracker(tracker._pid)
-    with monkeypatch.context() as local:
-        local.setattr(tracker, '_fd', -1)
+    def readiness(channel):
         with pytest.raises(OSError):
-            helpers._owned_tracker(tracker._pid)
-    with monkeypatch.context() as local:
-        local.setattr(tracker, '_pid', -1)
-        assert not helpers._owned_tracker(os.getpid())
+            os.fstat(descriptor[0])
+        if failure == 'readiness-interruption':
+            raise KeyboardInterrupt
+        raise RuntimeError('listener failed')
 
+    monkeypatch.setattr(snapshots.os, 'memfd_create', create_snapshot)
+    monkeypatch.setattr(snapshots.os, 'fchmod', prepare)
+    monkeypatch.setattr(owner, '_wait_for_web', readiness)
+    with ExitStack() as resources, owner:
+        def launch(*args, **kwargs):
+            assert descriptor[0] in kwargs['pass_fds']
+            if failure == 'creation':
+                raise OSError('launch failure')
+            if failure == 'interruption':
+                raise KeyboardInterrupt
+            resources.callback(os.close, os.dup(kwargs['pass_fds'][0]))
+            return child
 
-def test_cleanup_failures_are_aggregated_without_skipping_workers(monkeypatch):
-    children = [MagicMock(pid=101, exitcode=0), MagicMock(pid=102, exitcode=0)]
-    children[0].terminate.side_effect = RuntimeError('terminate fault')
-    children[0].join.side_effect = RuntimeError('join fault')
-    callback = MagicMock(side_effect=RuntimeError('callback fault'))
-    close = MagicMock(side_effect=RuntimeError('close fault'))
-    previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1)}
-    with patch.object(control, 'reexec_application') as execute:
-        with (pytest.raises(RuntimeError, match='restart refused') as error,
-              control.WorkerSupervisor(MagicMock(side_effect=children), on_workers_stopped=close) as supervisor):
-            supervisor.start(lambda: None, on_exit=callback)
-            supervisor.start(lambda: None, on_exit=callback)
-            supervisor._request_shutdown(signal.SIGUSR1, None)
-        execute.assert_not_called()
-    for child in children:
-        child.terminate.assert_called_once()
-        child.join.assert_called_once()
-    assert callback.call_count == 2
-    close.assert_called_once()
-    for detail in ['terminate fault', 'join fault', 'callback fault', 'close fault']:
-        assert detail in str(error.value)
-    assert len(supervisor.cleanup_errors) == 5
-    assert not supervisor.children_joined
-    assert {s: signal.getsignal(s) for s in previous} == previous
-    # No second callback, close or re-exec after an unsuccessful cleanup.
-    with pytest.raises(RuntimeError, match='restart refused'):
-        supervisor.__exit__(None, None, None)
-    assert callback.call_count == 2
-    close.assert_called_once()
-
-
-def test_callback_failure_still_joins_each_worker():
-    children = [MagicMock(pid=101, exitcode=0), MagicMock(pid=102, exitcode=None)]
-    children[1].join.side_effect = [None, None]
-    supervisor = control.WorkerSupervisor(MagicMock(side_effect=children))
-    supervisor.start(lambda: None, on_exit=MagicMock(side_effect=ValueError('callback fault')))
-    supervisor.start(lambda: None)
-    with pytest.raises(RuntimeError, match='did not terminate') as error:
-        supervisor.__exit__(None, None, None)
-    assert 'callback fault' in str(error.value)
-    assert children[0].join.call_count == 1
-    assert children[1].join.call_count == 2
-    children[1].kill.assert_called_once()
-    assert not supervisor.children_joined
+        popen = MagicMock(side_effect=launch)
+        monkeypatch.setattr(control.subprocess, 'Popen', popen)
+        owner.create_restart_capability()
+        if failure == 'stopping':
+            assert owner.start('webui', {}, '/synthetic.db') is None
+        else:
+            error = {'prepare': OSError, 'creation': OSError, 'interruption': KeyboardInterrupt,
+                     'readiness': RuntimeError, 'readiness-interruption': KeyboardInterrupt}[failure]
+            with pytest.raises(error):
+                owner.start('webui', {}, '/synthetic.db')
+        assert len(descriptor) == 1
+        with pytest.raises(OSError):
+            os.fstat(descriptor[0])
+    assert popen.call_count == int(failure not in {'prepare', 'stopping'})
+    assert child.wait.call_count == int(failure.startswith('readiness'))
 
 
 @pytest.mark.parametrize('failure', ['construction', 'start'])
@@ -241,79 +193,3 @@ def test_concurrent_restart_requests_start_one_thread(monkeypatch):
         scheduled.return_value.start.assert_called_once()
         scheduled.call_args.kwargs['target']()
     capability.request.assert_called_once()
-
-
-def paused_manager_worker_scenario(root):
-    from tests.spawn_scenarios import termination_worker
-    root = Path(root)
-    owner = runtime.MqttRuntimeDiagnostics()
-    writer = owner.begin_worker()
-    manager = owner._manager._process
-    descriptor = os.pidfd_open(manager.pid)
-    receiver, sender = control.APPLICATION_CONTEXT.Pipe(duplex=False)
-    child = None
-    try:
-        start = time.monotonic()
-        with control.WorkerSupervisor(control.APPLICATION_CONTEXT.Process,
-                                      on_workers_stopped=owner.close) as supervisor:
-            child = supervisor.start(termination_worker, args=(root, sender),
-                                     on_exit=lambda: owner.stop_worker(writer))
-            sender.close()
-            assert receiver.poll(8)
-            assert receiver.recv_bytes() == b'ready'
-            signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-            supervisor._request_shutdown(signal.SIGTERM, None)
-        assert time.monotonic() - start < 15
-        assert child.exitcode == 0
-        assert (root / 'cleanup-finished').exists()
-        assert not Path(f'/proc/{child.pid}').exists()
-        assert not Path(f'/proc/{manager.pid}').exists()
-        assert helpers.child_pids() <= {helpers.resource_tracker._resource_tracker._pid}
-    finally:
-        sender.close()
-        receiver.close()
-        if child is not None:
-            if child.is_alive():
-                child.kill()
-            child.join(timeout=2)
-        if manager.is_alive():
-            signal.pidfd_send_signal(descriptor, signal.SIGCONT)
-        owner.close()
-        os.close(descriptor)
-
-
-def test_paused_manager_does_not_prevent_real_worker_cleanup(tmp_path):
-    run_worker_scenario(paused_manager_worker_scenario, tmp_path, timeout=25)
-
-
-def test_manager_cleanup_continues_after_control_failure(monkeypatch):
-    owner = runtime.MqttRuntimeDiagnostics()
-    process = owner._manager._process
-    try:
-        with (patch.object(runtime, '_bounded_control', side_effect=RuntimeError('control fault')),
-              pytest.raises(RuntimeError, match='restart refused') as error):
-            owner.close()
-        assert 'control fault' in str(error.value.__cause__.exceptions[0])
-        assert process.exitcode is not None
-        assert not Path(f'/proc/{process.pid}').exists()
-    finally:
-        owner.close()
-
-
-@pytest.mark.parametrize('failure', ['start', 'store'])
-def test_manager_partial_initialisation_removes_owned_socket_directory(tmp_path, monkeypatch, failure):
-    directory_factory = runtime.TemporaryDirectory
-    directories = []
-
-    def directory(**kwargs):
-        result = directory_factory(dir=tmp_path, **kwargs)
-        directories.append(Path(result.name))
-        return result
-
-    monkeypatch.setattr(runtime, 'TemporaryDirectory', directory)
-    method = 'start' if failure == 'start' else 'MqttRuntimeStore'
-    with (patch.object(runtime._RuntimeManager, method, side_effect=RuntimeError('initialisation fault')),
-          pytest.raises(RuntimeError, match='initialisation fault')):
-        runtime.MqttRuntimeDiagnostics()
-    assert directories
-    assert all(not path.exists() for path in directories)

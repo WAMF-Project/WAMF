@@ -261,11 +261,14 @@ def test_native_flask_and_monitor_share_the_explicit_m3_read_boundary(monkeypatc
     monitor = MagicMock()
     monkeypatch.setattr(speciesid, 'get_mqtt_runtime_status', read)
     monkeypatch.setattr(speciesid, 'start_health_monitor', monitor)
-    monkeypatch.setattr(speciesid.app, 'run', MagicMock())
+    from tests.worker_subprocess import mock_web_listener
+
+    monkeypatch.setattr('app.metadata_tasks.stop_metadata_worker', lambda: None)
     monkeypatch.setitem(speciesid.app.extensions, 'mqtt_runtime_status', None)
     reader = object()
-    speciesid.run_webui(reader)
-    accessor = speciesid.app.extensions['mqtt_runtime_status']
+    with mock_web_listener():
+        speciesid.run_webui(reader)
+        accessor = speciesid.app.extensions['mqtt_runtime_status']
     assert accessor() == connected()
     read.assert_called_once_with(reader)
     assert monitor.call_args.kwargs['mqtt_runtime_status'] is accessor

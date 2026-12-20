@@ -452,7 +452,7 @@ def test_child_shutdown_force_exits_after_bounded_grace_when_active(monkeypatch)
     )
 
     scheduler.shutdown.assert_called_once_with(wait=False)
-    force_exit.assert_called_once_with(0)
+    force_exit.assert_called_once_with(1)
 
 
 def _real_test_scheduler(work_tracker, jobs, shutdown_called):
@@ -613,7 +613,7 @@ def _blocked_work_uses_bounded_force_exit_path():
         )
 
     assert shutdown_called.is_set()
-    assert forced == [0]
+    assert forced == [1]
     assert completed.wait(2)
 
 
@@ -654,7 +654,7 @@ def _tracks_submitted_callback_before_entry():
         os.kill(os.getpid(), retention_scheduler.signal.SIGTERM)
 
     def force_exit(code):
-        assert code == 0
+        assert code == 1
         assert not queued_entered.is_set()
         forced_while_queued.set()
         raise ForcedExit
@@ -699,38 +699,38 @@ def test_native_supervisor_starts_exactly_one_scheduler_only_when_enabled(
     monkeypatch, enabled, expected_processes
 ):
     import speciesid
+    from tests.worker_subprocess import mock_worker_start
 
     monkeypatch.setattr(speciesid, "config", _native_config(enabled))
     monkeypatch.setattr(speciesid, "load_config", MagicMock())
     monkeypatch.setattr(speciesid, "ensure_schema", MagicMock())
     monkeypatch.setattr(speciesid, "log_system_event", MagicMock())
-    flask = MagicMock(pid=101)
-    flask.is_alive.side_effect = [True, False, False]
+    flask = MagicMock(pid=101, returncode=0)
+    flask.poll.side_effect = [None, 0, 0]
     mqtt = MagicMock(pid=102)
-    mqtt.is_alive.return_value = True
+    mqtt.poll.return_value = None
     processes = [flask, mqtt]
     scheduler = None
     if enabled:
         scheduler = MagicMock(pid=103)
-        scheduler.is_alive.side_effect = [True, False]
+        scheduler.poll.return_value = None
         processes.append(scheduler)
     factory = MagicMock(side_effect=processes)
-    monkeypatch.setattr(speciesid, "create_worker_process", factory)
-
-    speciesid.main()
+    with mock_worker_start(factory):
+        speciesid.main()
 
     assert factory.call_count == expected_processes
     scheduler_targets = [
-        call.kwargs.get("target")
+        call.args[0]
         for call in factory.call_args_list
-        if call.kwargs.get("target") is speciesid.run_scheduler_child
+        if call.args[0] == "retention"
     ]
     assert len(scheduler_targets) == int(enabled)
     if scheduler is not None:
         scheduler.terminate.assert_called_once()
-        scheduler.join.assert_called_once_with(
-            timeout=speciesid.SCHEDULER_PARENT_SHUTDOWN_GRACE_SECONDS
-        )
+        scheduler.wait.assert_called_once()
+        assert 0 < scheduler.wait.call_args.kwargs['timeout'] <= speciesid.SCHEDULER_PARENT_SHUTDOWN_GRACE_SECONDS
+        assert factory.call_args.kwargs['grace'] == 32
 
 
 @pytest.mark.usefixtures('standalone_startup_storage')
@@ -738,30 +738,30 @@ def test_scheduler_starts_even_when_mqtt_frigate_readiness_disables_detector(
     monkeypatch,
 ):
     import speciesid
+    from tests.worker_subprocess import mock_worker_start
 
     monkeypatch.setattr(speciesid, "config", _native_config(True))
     monkeypatch.setattr(speciesid, "load_config", MagicMock())
     monkeypatch.setattr(speciesid, "ensure_schema", MagicMock())
     monkeypatch.setattr(speciesid, "preflight", lambda config: ["mqtt.host"])
     monkeypatch.setattr(speciesid, "log_system_event", MagicMock())
-    flask = MagicMock(pid=101)
-    flask.is_alive.side_effect = [True, False, False]
+    flask = MagicMock(pid=101, returncode=0)
+    flask.poll.side_effect = [None, 0, 0]
     scheduler = MagicMock(pid=103)
-    scheduler.is_alive.side_effect = [True, False]
+    scheduler.poll.return_value = None
     factory = MagicMock(side_effect=[flask, scheduler])
-    monkeypatch.setattr(speciesid, "create_worker_process", factory)
+    with mock_worker_start(factory):
+        speciesid.main()
 
-    speciesid.main()
-
-    targets = [call.kwargs["target"] for call in factory.call_args_list]
-    assert targets == [speciesid.run_webui, speciesid.run_scheduler_child]
+    targets = [call.args[0] for call in factory.call_args_list]
+    assert targets == ["webui", "retention"]
 
 
 def test_scheduler_unexpected_exit_uses_capped_backoff_without_rapid_respawn():
     import speciesid
 
-    dead = MagicMock(exitcode=7)
-    dead.is_alive.return_value = False
+    dead = MagicMock(returncode=7)
+    dead.poll.return_value = dead.returncode
     replacement = MagicMock()
     workers = MagicMock()
     workers.start.return_value = replacement
@@ -792,8 +792,8 @@ def test_scheduler_unexpected_exit_uses_capped_backoff_without_rapid_respawn():
 def test_scheduler_restart_delay_is_bounded_and_resets_after_stable_run():
     import speciesid
 
-    dead = MagicMock(exitcode=9)
-    dead.is_alive.return_value = False
+    dead = MagicMock(returncode=9)
+    dead.poll.return_value = dead.returncode
     capped = speciesid.SchedulerWorkerState(
         config_snapshot={},
         process=dead,
@@ -807,7 +807,7 @@ def test_scheduler_restart_delay_is_bounded_and_resets_after_stable_run():
     assert capped.restart_delay == speciesid.SCHEDULER_RESTART_MAX_SECONDS
 
     alive = MagicMock()
-    alive.is_alive.return_value = True
+    alive.poll.return_value = None
     state = speciesid.SchedulerWorkerState(
         config_snapshot={},
         process=alive,

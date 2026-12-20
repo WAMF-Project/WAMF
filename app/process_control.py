@@ -2,23 +2,32 @@
 
 import json
 import logging
-import multiprocessing
 import os
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 INSTANCE_ID = secrets.token_hex(16)
-APPLICATION_CONTEXT = multiprocessing.get_context('spawn')
-PARENT_DEATH_GRACE_SECONDS = 35
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BOOTSTRAP_BYTES = 1024 * 1024
+BOOTSTRAP_SECONDS = 5
+WEB_READY_SECONDS = 20
+WORKER_ENV = {
+    'HOME', 'PATH', 'TMPDIR', 'LANG', 'LANGUAGE', 'TZ', 'TZDIR',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+    'WHOSATMYFEEDER_CONFIG',
+}
 _restart_capability = None
 _restart_scheduled = False
 _restart_lock = threading.Lock()
-_parent_monitor = None
 
 
 def get_instance_id():
@@ -37,21 +46,20 @@ def _unique_message(pairs):
 class RestartCapability:
     """Private datagram endpoint: a bounded message cannot leave a partial frame."""
 
-    def __init__(self, endpoint, generation):
+    def __init__(self, endpoint, generation, core_pid=None):
         self.endpoint = endpoint
         self.generation = generation
         self.pid = None
-        self.parent = None
+        self.core_pid = core_pid
 
     def bind(self):
         self.pid = os.getpid()
-        self.parent = multiprocessing.parent_process()
         self.endpoint.setblocking(False)
 
     def available(self):
         try:
             return (self.pid == os.getpid() and self.endpoint.fileno() >= 0
-                    and self.parent is not None and self.parent.is_alive())
+                    and self.core_pid == os.getppid())
         except (OSError, ValueError):
             return False
 
@@ -70,7 +78,7 @@ class RestartCapability:
 
 
 def initialize_worker(role, restart_capability=None):
-    global INSTANCE_ID, _restart_capability, _restart_scheduled, _parent_monitor
+    global INSTANCE_ID, _restart_capability, _restart_scheduled
     if role != 'webui' and restart_capability is not None:
         raise RuntimeError('Restart capability is restricted to the web worker')
     configure_worker_signals()
@@ -84,21 +92,6 @@ def initialize_worker(role, restart_capability=None):
         _restart_capability = restart_capability
         if restart_capability is not None:
             restart_capability.bind()
-    parent = multiprocessing.parent_process()
-    if parent is not None and _parent_monitor is None:
-        from multiprocessing.connection import wait
-
-        def watch_parent():
-            wait([parent.sentinel])
-            # Only signal this process, never a stored numeric parent PID.
-            os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(PARENT_DEATH_GRACE_SECONDS)
-            # A parentless worker cannot retain resources indefinitely if its
-            # cooperative TERM cleanup stalls. This exits only our own process.
-            os._exit(1)
-
-        _parent_monitor = threading.Thread(target=watch_parent, name='wamf-parent-monitor', daemon=True)
-        _parent_monitor.start()
 
 
 def native_restart_available():
@@ -146,24 +139,17 @@ def reexec_application():
 class WorkerSupervisor:
     """Own worker lifetime, including startup failures and parent-only signals."""
 
-    def __init__(self, process_factory, *, on_workers_stopped=None, restart_context=None):
-        self.process_factory = process_factory
-        self.children = []
+    def __init__(self):
+        self.children = {}
         self.stopping = False
         self.received_signal = None
         self.restart_requested = False
-        self.children_joined = False
-        self.cleanup_errors = []
-        self.owner_pid = os.getpid()
+        self.reexec_ready = False
         self.previous_handlers = {}
-        self.shutdown_grace_seconds = {}
-        self.exit_callbacks = {}
-        self.on_workers_stopped = on_workers_stopped
-        self.restart_context = restart_context
-        self.restart_receiver = None
-        self.restart_sender = None
-        self.restart_generation = None
-        self.web_worker = None
+        self.restart_receiver = self.restart_sender = None
+        self.restart_generation = self.web_worker = None
+        self.mqtt_worker = None
+        self.lifeline = None
 
     def create_restart_capability(self):
         self.invalidate_restart()
@@ -172,14 +158,14 @@ class WorkerSupervisor:
         sender.setblocking(False)
         self.restart_receiver, self.restart_sender = receiver, sender
         self.restart_generation = secrets.token_hex(32)
-        return RestartCapability(sender, self.restart_generation)
+        return RestartCapability(sender, self.restart_generation, os.getpid())
 
     def register_web_worker(self, process):
         if self.web_worker is not None and self.web_worker is not process:
             self.invalidate_restart()
             raise RuntimeError('Replacing the web worker requires a fresh restart capability')
         self.web_worker = process
-        # spawn has duplicated the capability. Parent must not retain its end.
+        # Only the web worker retains its send endpoint.
         if self.restart_sender is not None:
             self.restart_sender.close()
             self.restart_sender = None
@@ -195,7 +181,7 @@ class WorkerSupervisor:
     def poll_restart(self):
         if self.stopping or self.restart_receiver is None or self.web_worker is None:
             return
-        if self.web_worker.exitcode is not None:
+        if self.web_worker.poll() is not None:
             self.invalidate_restart()
             return
         for _ in range(8):
@@ -210,7 +196,7 @@ class WorkerSupervisor:
                 continue
             try:
                 message = json.loads(payload, object_pairs_hook=_unique_message)
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 continue
             if (type(message) is dict and set(message) == {'version', 'operation', 'generation'}
                     and type(message['version']) is int and message['version'] == 1
@@ -220,124 +206,168 @@ class WorkerSupervisor:
                 return
 
     def _request_shutdown(self, signum, frame):
-        # Only the owning supervisor may change its lifecycle state. A copied
-        # handler must never clean up sibling processes.
-        if os.getpid() != self.owner_pid:
-            if signum == signal.SIGTERM:
-                # Before multiprocessing's child bootstrap, unwinding could
-                # run the parent's inherited cleanup against sibling PIDs.
-                os._exit(0)
+        if signum == signal.SIGUSR1 and self.stopping:
             return
-        if signum == signal.SIGUSR1:
-            if self.stopping:
-                return
-            self.restart_requested = True
-        else:
-            # An operator stop always wins over a queued admin restart.
-            self.restart_requested = False
+        self.restart_requested = signum == signal.SIGUSR1
         self.stopping = True
         self.received_signal = signum
-        self.restart_generation = None
-        if signum != signal.SIGUSR1 and self.children_joined:
-            # Cancel even a stop arriving between the final restart check and
-            # execv. At this point exiting cannot leave any owned child behind.
+        # Only after workers, resources and the database lease are closed.
+        if self.reexec_ready and not self.restart_requested:
             raise SystemExit(0)
 
     def __enter__(self):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1):
-            self.previous_handlers[signum] = signal.signal(
-                signum, self._request_shutdown
-            )
+            self.previous_handlers[signum] = signal.signal(signum, self._request_shutdown)
+        try:
+            self.lifeline = os.pipe()
+        except OSError:
+            self._restore_handlers()
+            raise
         return self
 
-    def start(self, target, *, args=(), shutdown_grace_seconds=None, on_exit=None):
+    def start(self, role, config, database, *, diagnostics=None, generation=None, grace=10):
+        from app.worker_config_snapshot import open_snapshot
+
         if self.stopping:
             return None
-        process = self.process_factory(target=target, args=args)
-        # Register before start: a signal during fork must not leave an
-        # untracked child. The signal handler only sets a flag in the parent.
-        self.children.append(process)
-        if on_exit is not None:
-            self.exit_callbacks[id(process)] = on_exit
-        if shutdown_grace_seconds is not None:
-            self.shutdown_grace_seconds[id(process)] = shutdown_grace_seconds
-        process.start()
+        web = role == 'webui'
+        if role not in {'webui', 'mqtt', 'retention'}:
+            raise ValueError('Unknown native worker role')
+        payload = {'database': str(database)}
+        if web:
+            payload.update(restart=self.restart_generation, core_pid=os.getpid(),
+                           signing_key=os.environ.get('WAMF_SECRET_KEY') or None)
+        elif role == 'mqtt':
+            payload['generation'] = generation
+        try:
+            encoded = json.dumps(payload, allow_nan=False).encode()
+        except (TypeError, ValueError, RecursionError):
+            raise RuntimeError('Invalid native worker bootstrap') from None
+        if len(encoded) > BOOTSTRAP_BYTES:
+            raise RuntimeError('Native worker bootstrap exceeds size limit')
+
+        env = {key: value for key, value in os.environ.items()
+               if key in WORKER_ENV or key.startswith('LC_')}
+        if env.get('WHOSATMYFEEDER_CONFIG'):
+            env['WHOSATMYFEEDER_CONFIG'] = os.path.abspath(env['WHOSATMYFEEDER_CONFIG'])
+        if self.stopping:
+            return None
+        control, peer = socket.socketpair()
+        with control, peer:
+            endpoints = [peer.fileno(), self.lifeline[0],
+                         diagnostics.fileno() if diagnostics is not None else -1]
+            if web:
+                endpoints.append(self.restart_sender.fileno())
+            if self.stopping:
+                return None
+            with open_snapshot(config) as (snapshot_fd, snapshot_size):
+                if self.stopping:
+                    return None
+                process = subprocess.Popen(
+                    [os.path.abspath(sys.executable), '-I', '-B', str(REPO_ROOT / 'app/native_worker.py'),
+                     role, *map(str, (*endpoints, snapshot_fd, snapshot_size))],
+                    cwd=REPO_ROOT, stdin=subprocess.DEVNULL, env=env, close_fds=True,
+                    pass_fds=tuple(fd for fd in (*endpoints, snapshot_fd) if fd >= 0),
+                )
+                self.children[process] = grace
+            peer.close()
+            if web:
+                self.register_web_worker(process)
+            elif role == 'mqtt':
+                self.mqtt_worker = process
+            if self.stopping:
+                return process
+            try:
+                control.settimeout(BOOTSTRAP_SECONDS)
+                control.sendall(encoded)
+                control.shutdown(socket.SHUT_WR)
+                if web:
+                    self._wait_for_web(control)
+            except OSError:
+                raise RuntimeError(f'{role} worker bootstrap failed') from None
         return process
 
+    def _wait_for_web(self, control):
+        deadline = time.monotonic() + WEB_READY_SECONDS
+        control.settimeout(0.1)
+        while not self.stopping and time.monotonic() < deadline:
+            try:
+                if control.recv(1) == b'1':
+                    return
+                break
+            except TimeoutError:
+                continue
+        if not self.stopping:
+            raise RuntimeError('Web worker failed to bind its listener')
+
     def reap(self, process):
-        process.join(timeout=5)
-        if process.exitcode is None:
-            raise RuntimeError('Exited worker could not be reaped')
-        self._notify_exit(process)
-        self.children.remove(process)
-        self.shutdown_grace_seconds.pop(id(process), None)
+        if process not in self.children:
+            raise RuntimeError('Cannot reap an unowned worker')
+        exitcode = process.poll()
+        if exitcode is None:
+            raise RuntimeError('Cannot reap a running worker')
+        del self.children[process]
+        if process is self.mqtt_worker:
+            self.mqtt_worker = None
+        return exitcode
 
-    def _notify_exit(self, process):
-        callback = self.exit_callbacks.pop(id(process), None)
-        if callback is not None:
-            callback()
-
-    def _close_resources(self):
-        callback = self.on_workers_stopped
-        self.on_workers_stopped = None
-        if callback is not None:
-            callback()
-
-    def __exit__(self, exc_type, exc_value, traceback):
+    def stop(self):
         self.stopping = True
-
-        def attempt(operation, action):
+        self.invalidate_restart()
+        started = time.monotonic()
+        unresolved = self.mqtt_worker is not None and self.mqtt_worker not in self.children
+        clean = True
+        for process in tuple(self.children):
+            if process is self.mqtt_worker:
+                try:
+                    if process.poll() is not None:
+                        # Account for a crash before shutdown under the same rules as the watchdog.
+                        exitcode = self.reap(process)
+                        logger.info('Reaped MQTT subprocess that exited before shutdown (code=%s)', exitcode)
+                        continue
+                except OSError:
+                    clean = False
             try:
-                action()
-            except Exception as error:
-                self.cleanup_errors.append((operation, error))
-                logger.exception('Supervisor cleanup failed: %s', operation)
+                process.terminate()
+            except OSError:
+                clean = False
+        killed = []
+        for process, grace in sorted(self.children.items(), key=lambda child: child[1]):
+            try:
+                clean = process.wait(timeout=max(0, started + grace - time.monotonic())) == 0 and clean
+            except (subprocess.TimeoutExpired, OSError):
+                clean = False
+                logger.error('Worker PID %s did not stop; killing it', process.pid)
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                killed.append(process)
+        deadline = time.monotonic() + 5
+        for process in killed:
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except (subprocess.TimeoutExpired, OSError):
+                unresolved = True
+                logger.error('Worker PID %s could not be reaped', process.pid)
+        self.children.clear()
+        self.mqtt_worker = None
+        if unresolved or (self.restart_requested and not clean):
+            self.restart_requested = False
+            raise RuntimeError('Worker shutdown could not be confirmed; restart refused')
 
+    def _restore_handlers(self):
+        for signum, handler in self.previous_handlers.items():
+            signal.signal(signum, handler)
+
+    def __exit__(self, *exc):
         try:
-            attempt('restart invalidation', self.invalidate_restart)
-            # Essential termination precedes observational callbacks. Failure
-            # for one child must never skip another child's cleanup.
-            for process in self.children:
-                def terminate(process=process):
-                    if process.pid is not None and process.is_alive():
-                        process.terminate()
-                attempt('worker termination', terminate)
-            for process in self.children:
-                attempt('worker exit callback', lambda process=process: self._notify_exit(process))
-            for process in self.children:
-                if process.pid is None:
-                    continue
-                grace = self.shutdown_grace_seconds.get(id(process), 10)
-                attempt('worker join', lambda process=process, grace=grace: process.join(timeout=grace))
-                if process.exitcode is None:
-                    logger.error('Worker PID %s did not stop; killing it', process.pid)
-                    attempt('worker kill', process.kill)
-                    attempt('worker kill join', lambda process=process: process.join(timeout=5))
-                    if process.exitcode is None:
-                        error = RuntimeError('Worker did not terminate; restart refused')
-                        self.cleanup_errors.append(('worker termination verification', error))
-                        logger.error('%s (PID %s)', error, process.pid)
-            attempt('owned resource close', self._close_resources)
-            if self.cleanup_errors:
-                detail = '; '.join(f'{name}: {error}' for name, error in self.cleanup_errors)
-                raise RuntimeError(f'Supervisor cleanup failed; restart refused: {detail}') from ExceptionGroup(
-                    'Individual cleanup failures', [error for _, error in self.cleanup_errors])
-            # A repeated stop may only exit immediately once resources as well
-            # as workers have been confirmed cleaned up.
-            self.children_joined = True
-            if exc_type is None and self.restart_requested:
-                logger.info("All child processes joined; re-executing WAMF")
-                if self.restart_context is None:
-                    reexec_application()
-                else:
-                    with self.restart_context():
-                        reexec_application()
+            if self.children or self.mqtt_worker is not None or self.restart_receiver is not None:
+                self.stop()
         finally:
-            try:
-                attempt('restart invalidation', self.invalidate_restart)
-            finally:
-                for signum, handler in self.previous_handlers.items():
-                    signal.signal(signum, handler)
+            for fd in self.lifeline:
+                os.close(fd)
+            self._restore_handlers()
 
 
 def configure_worker_signals():

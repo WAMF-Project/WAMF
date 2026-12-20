@@ -243,6 +243,83 @@ def test_upload_ignores_name_limits_bytes_and_preserves_source(admin_db, managed
     assert webui.DBPATH == target
 
 
+@pytest.mark.parametrize('failure', ['constructor', 'start', 'memory', 'after-launch'])
+def test_upload_job_start_failure_rolls_back_registration(admin_db, managed, monkeypatch, failure):
+    from app import database_admin as jobs_module
+    from routes import database_admin as routes
+
+    client, target, _, manager = admin_db
+    uploads, constructed = [], []
+    create_thread = jobs_module.threading.Thread
+    error = (MemoryError if failure in {'memory', 'after-launch'} else RuntimeError)('injected startup failure')
+    stage_upload = Mock(wraps=jobs_module.stage_restore_from_stream)
+
+    @contextmanager
+    def track_upload():
+        with reserve_backup() as (identity, file):
+            uploads.append((wamf_paths.get_database_backup_root() / '.staging' / identity.filename, file))
+            yield identity, file
+
+    def fail_thread(**kwargs):
+        if failure == 'constructor':
+            raise error
+        worker = create_thread(**kwargs)
+        constructed.append(worker)
+        start = worker.start
+
+        def fail_start():
+            assert manager.worker is None
+            if failure == 'after-launch':
+                start()
+            raise error
+
+        worker.start = fail_start
+        return worker
+
+    def upload():
+        package = wamf_paths.get_database_backup_root() / managed.filename
+        return client.post(BASE + '/restore/upload', data=package.read_bytes(),
+                           content_type='application/zip', headers=HEADERS)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(routes, 'reserve_backup', track_upload)
+        patches.setattr(jobs_module.threading, 'Thread', fail_thread)
+        patches.setattr(jobs_module, 'stage_restore_from_stream', stage_upload)
+        if isinstance(error, MemoryError):
+            with pytest.raises(MemoryError) as raised:
+                upload()
+            assert raised.value is error
+        else:
+            response = upload()
+            assert response.status_code == 409
+            assert response.json['code'] == 'operation_unavailable'
+
+        if failure == 'after-launch':
+            worker, = constructed
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        else:
+            assert all(worker.ident is None for worker in constructed)
+        stage_upload.assert_not_called()
+        (path, file), = uploads
+        assert file.closed and not path.exists()
+        assert manager.snapshot() is manager.active is manager.worker is None
+        assert not manager.cleanup_failed
+        with manager.reserve_restart(), exclusive_database_lifecycle(target):
+            pass
+
+    if failure == 'memory':
+        response = upload()
+        assert response.status_code == 202
+        worker = manager.worker
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert manager.snapshot(response.json['job_id'])['result']['success']
+        assert manager.stop() is worker
+    else:
+        assert manager.stop() is None
+
+
 def test_confirm_queues_one_restart_no_application_before_restart(admin_db, managed):
     client, target, restart, _ = admin_db
     preview = stage(client, managed)
@@ -403,7 +480,7 @@ def test_native_startup_applies_before_schema_event_and_workers(admin_db, manage
     monkeypatch.setattr(coordination, 'apply_restore', apply)
     monkeypatch.setattr(core, 'ensure_schema', schema)
     monkeypatch.setattr(core, 'log_system_event', lambda **kwargs: order.append('event'))
-    diagnostics.side_effect = lambda: order.append('diagnostics') or Mock()
+    diagnostics.side_effect = lambda: order.append('diagnostics') or diagnostics.return_value
     original_factory = factory.side_effect
     factory.side_effect = lambda *args, **kwargs: order.append('worker') or original_factory(*args, **kwargs)
     core.main()
@@ -737,3 +814,64 @@ def test_admin_worker_timeout_is_reported(tmp_path, monkeypatch):
             assert not worker.is_alive()
     assert manager.active is None
     assert manager.snapshot(identifier)['done']
+
+
+def test_shutdown_cancels_owned_job_and_closes_admission(monkeypatch, tmp_path):
+    import threading
+
+    from app import database_admin
+
+    started = threading.Event()
+    cleaned = threading.Event()
+
+    def backup(path, root, *, progress, cancelled):
+        started.set()
+        deadline = threading.Event()
+        for _ in range(200):
+            if cancelled():
+                break
+            deadline.wait(.01)
+        else:
+            raise AssertionError('Backup was not cancelled')
+        raise ValueError('cancelled')
+
+    monkeypatch.setattr(database_admin, 'create_backup', backup)
+    monkeypatch.setattr(database_admin, 'get_database_backup_root', lambda: tmp_path)
+    jobs = database_admin.DatabaseJobs()
+    identifier = jobs.start('backup', tmp_path / 'synthetic.db', cleanup=cleaned.set)
+    try:
+        assert started.wait(2)
+    finally:
+        worker = jobs.stop()
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert cleaned.is_set()
+    assert jobs.snapshot(identifier)['done']
+    assert not jobs.cleanup_failed
+    with pytest.raises(ValueError, match='still active'):
+        jobs.start('backup', tmp_path / 'synthetic.db')
+
+
+def test_failed_job_cleanup_is_recorded_for_shutdown(monkeypatch, tmp_path):
+    import threading
+
+    from app import database_admin
+
+    errors = []
+    monkeypatch.setattr(threading, 'excepthook', errors.append)
+    monkeypatch.setattr(database_admin, 'get_database_backup_root', lambda: tmp_path)
+
+    def failed_backup(*args, **kwargs):
+        raise ValueError('cancelled')
+
+    def failed_cleanup():
+        raise OSError('synthetic cleanup failure')
+
+    monkeypatch.setattr(database_admin, 'create_backup', failed_backup)
+    jobs = database_admin.DatabaseJobs()
+    jobs.start('backup', tmp_path / 'synthetic.db', cleanup=failed_cleanup)
+    worker = jobs.stop()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert jobs.cleanup_failed
+    assert len(errors) == 1 and isinstance(errors[0].exc_value, OSError)

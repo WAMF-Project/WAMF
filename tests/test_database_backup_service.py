@@ -615,3 +615,32 @@ def test_source_probe_refuses_unrelated_parent(source):
                            cwd=Path(service.__file__).resolve().parent.parent,
                            capture_output=True, text=True, timeout=5, check=False)
     assert child.returncode == 2 and child.stdout == ''
+
+
+@pytest.mark.parametrize('exclusive', [False, True])
+def test_source_inspector_retains_caller_lifecycle_lease(source, monkeypatch, exclusive):
+    from contextlib import ExitStack, nullcontext
+
+    from app.database_lifecycle import (
+        DatabaseLifecycleError,
+        exclusive_database_lifecycle,
+    )
+
+    popen = subprocess.Popen
+    with ExitStack() as inherited:
+        def launch(*args, **kwargs):
+            # An open copy of the same description models the inspector outliving
+            # its owner, without leaving a subprocess behind.
+            (lease_fd,) = kwargs['pass_fds']
+            replica = os.dup(lease_fd)
+            inherited.callback(os.close, replica)
+            assert os.path.samestat(os.fstat(replica), Path(f'{source}.lifecycle.lock').stat())
+            return popen(*args, **kwargs)
+
+        monkeypatch.setattr(service.subprocess, 'Popen', launch)
+        with exclusive_database_lifecycle(source) if exclusive else nullcontext() as owner:
+            assert create(source, lifecycle_owner=owner).success
+        with pytest.raises(DatabaseLifecycleError), exclusive_database_lifecycle(source):
+            pytest.fail('Exclusive startup must wait for the inspection lease copy')
+    with exclusive_database_lifecycle(source):
+        pass

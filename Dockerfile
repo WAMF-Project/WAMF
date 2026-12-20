@@ -1,13 +1,23 @@
-FROM python:3.11-slim
+# Review and refresh the Linux/AMD64 base digest for OS security updates.
+FROM python:3.14.11-slim-trixie@sha256:fdf871d39d588d384e803adde1436664fd3edef1edee65e75385d6336ab6f55b
 
 WORKDIR /app
 
+# Apply only the reviewed Debian security updates. Refresh these exact pins
+# together with the base digest when trixie-security rotates package versions.
 RUN apt-get update \
-&& apt-get upgrade -y \
+    && apt-get install -y --only-upgrade --no-install-recommends \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt constraints-tooling.txt ./
+COPY scripts/bootstrap-pip.sh ./scripts/bootstrap-pip.sh
+RUN sh scripts/bootstrap-pip.sh python \
+    && python -m pip --disable-pip-version-check install --no-cache-dir --only-binary=:all: -r requirements.txt \
+    && python -m pip check \
+    && python -m pip --disable-pip-version-check uninstall --yes pip \
+    && python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('pip') is not None)"
 
 COPY model.tflite .
 COPY models/ ./models/

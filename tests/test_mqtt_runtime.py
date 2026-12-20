@@ -1,8 +1,8 @@
 """Production diagnostics use real IPC, fake MQTT callbacks, and no broker."""
 
-import multiprocessing
 import signal
 import threading
+import time
 from dataclasses import FrozenInstanceError, asdict
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13,22 +13,64 @@ import pytest
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 
+from app import mqtt_runtime as wire
 from app.mqtt_runtime import (
     MqttRuntimeDiagnostics,
+    MqttRuntimeReader,
     MqttRuntimeSnapshot,
+    MqttRuntimeWriter,
     get_mqtt_runtime_status,
 )
 from app.mqtt_settings import MqttSettings
-from app.process_control import WorkerSupervisor
+
+
+class RuntimeHarness:
+    """Drive a publication and relay synchronously around callback assertions."""
+
+    def __init__(self):
+        self.owner = MqttRuntimeDiagnostics()
+        self.endpoint = self.owner.web_channel()
+        self.endpoint.settimeout(1)
+        self.reader = self
+        self.source = self.writer = None
+        self._accept()
+
+    def _accept(self):
+        self.latest = wire._receive(self.endpoint, relay=True)[2]
+
+    def begin_worker(self):
+        if self.source is not None:
+            self.source.close()
+        generation, self.source = self.owner.begin_worker()
+        self.writer = MqttRuntimeWriter(generation)
+        return self.writer
+
+    def stop_worker(self):
+        self.owner.stop_worker()
+        self._accept()
+        self.writer = None
+
+    def read(self):
+        if self.writer is not None:
+            wire._send(self.source, [time.monotonic_ns(), asdict(self.writer.read())])
+        self.owner.poll()
+        self._accept()
+        return self.latest
+
+    def close(self):
+        if self.source is not None:
+            self.source.close()
+        self.endpoint.close()
+        self.owner.close()
 
 
 @pytest.fixture
 def runtime():
-    owner = MqttRuntimeDiagnostics()
+    harness = RuntimeHarness()
     try:
-        yield owner
+        yield harness
     finally:
-        owner.close()
+        harness.close()
 
 
 @pytest.fixture
@@ -88,17 +130,15 @@ def test_initial_and_started_state_are_safe_ordinary_data(runtime):
         started.connection_state = 'connected'
 
 
-def test_loaded_classifier_observation_crosses_existing_worker_ipc(runtime):
+def test_loaded_classifier_observation_crosses_both_diagnostic_hops(runtime):
     from app.classifier_runtime import ClassifierRuntimeSnapshot
 
     writer = runtime.begin_worker()
-    identity = ClassifierRuntimeSnapshot(state='ready', model_id='bird', model_version='aiy-v1')
-    child = multiprocessing.Process(target=writer.record_classifier, args=(identity,))
-    child.start()
-    child.join(timeout=5)
-    assert child.exitcode == 0
+    identity = ClassifierRuntimeSnapshot(state='ready', model_id='bird', model_version='aiy-v1',
+                                         path='/models/bird.tflite', sha256='a' * 64)
+    writer.record_classifier(identity)
     assert get_mqtt_runtime_status(runtime.reader).classifier == identity
-    runtime.stop_worker(writer)
+    runtime.stop_worker()
     assert get_mqtt_runtime_status(runtime.reader).classifier.state == 'stopped'
 
 
@@ -239,7 +279,7 @@ def test_generations_clear_history_and_reject_old_updates_and_invalidation(runti
     connect(client, old)
     subscribe(client, old)
     old.runtime.record('event_received')
-    runtime.stop_worker(old.runtime)
+    runtime.stop_worker()
     stopped = get_mqtt_runtime_status(runtime.reader)
     assert stopped.connection_state == 'stopped'
     assert not stopped.is_current
@@ -251,75 +291,92 @@ def test_generations_clear_history_and_reject_old_updates_and_invalidation(runti
         assert getattr(starting, key) is None
     old.runtime.record('connack_accepted')
     old.runtime.record('subscribed')
-    runtime.stop_worker(old.runtime)
+    # An obsolete report cannot renew or restore observations in Core.
+    wire._send(runtime.source, [time.monotonic_ns(), asdict(old.runtime.read())])
     assert get_mqtt_runtime_status(runtime.reader) == starting
     new.record('started')
     assert get_mqtt_runtime_status(runtime.reader).worker_started_at is not None
 
 
-def _real_consumer(writer, ready, release):
+def _eventually(predicate):
+    deadline = time.monotonic() + 2
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+
+
+def test_receiver_keeps_quiet_valid_observations_then_withdraws_on_core_eof():
+    owner = MqttRuntimeDiagnostics()
+    reader = MqttRuntimeReader(owner.web_channel())
+    generation, peer = owner.begin_worker()
+    writer = MqttRuntimeWriter(generation)
     writer.record('started')
     writer.record('connack_accepted')
     writer.record('subscribed')
-    writer.record('event_received')
-    ready.set()
-    release.wait(10)
+    stop = threading.Event()
+    publisher = threading.Thread(target=wire.publish_mqtt, args=(peer, writer, stop))
+    publisher.start()
+    try:
+        def operational():
+            owner.poll()
+            return reader.read().is_operational
+        _eventually(operational)
+        assert reader.read().last_event_message_at is None
+        owner.stop_worker()
+        _eventually(lambda: reader.read().connection_state == 'stopped')
+        assert not reader.read().is_current
+        owner.close()
+        _eventually(lambda: reader.read().reason_code == 'diagnostics_unavailable')
+    finally:
+        stop.set()
+        publisher.join(timeout=2)
+        peer.close()
+        owner.close()
+        reader.close()
+    assert not publisher.is_alive()
 
 
-def _read_in_child(reader, connection):
-    connection.send(asdict(get_mqtt_runtime_status(reader)))
-    connection.close()
-
-
-@pytest.mark.parametrize('start_method', ['fork', 'spawn'])
-def test_updates_cross_both_worker_and_flask_process_boundaries(runtime, start_method):
-    ctx = multiprocessing.get_context(start_method)
-    ready, release = ctx.Event(), ctx.Event()
+@pytest.mark.parametrize('malformed', [b'invalid', b'\xff', b'x' * (wire.FRAME_BYTES + 1),
+                                      b'[1, {"same": 1, "same": 2}]'])
+def test_bad_packets_do_not_renew_freshness(runtime, monkeypatch, malformed):
     writer = runtime.begin_worker()
-    with WorkerSupervisor(ctx.Process) as workers:
-        process = workers.start(_real_consumer, args=(writer, ready, release),
-                                on_exit=lambda: runtime.stop_worker(writer))
-        assert ready.wait(5)
-        parent = get_mqtt_runtime_status(runtime.reader)
-        assert parent.is_operational
-        assert parent.last_event_message_at is not None
-        receive, send = ctx.Pipe(duplex=False)
-        reader_process = workers.start(_read_in_child, args=(runtime.reader, send))
-        assert receive.poll(5)
-        assert receive.recv() == asdict(parent)
-        reader_process.join(5)
-        assert reader_process.exitcode == 0
-        receive.close()
-        send.close()
-        release.set()
-        process.join(5)
-        assert process.exitcode == 0
-        workers.reap(process)
-        assert not get_mqtt_runtime_status(runtime.reader).is_operational
+    writer.record('connack_accepted')
+    writer.record('subscribed')
+    assert runtime.read().is_operational
+    runtime.source.send(malformed)
+    timestamp = runtime.owner.sample
+    monkeypatch.setattr(wire, 'LEASE_NS', 0)
+    runtime.owner.poll()
+    runtime._accept()
+    assert runtime.owner.sample == timestamp
+    assert runtime.latest.reason_code == 'diagnostics_stale'
+    assert not runtime.latest.is_operational
 
 
-@pytest.mark.parametrize('termination', ['terminate', 'kill'])
-def test_abrupt_worker_exit_is_invalidated_by_supervisor(runtime, termination):
-    ready, release = multiprocessing.Event(), multiprocessing.Event()
+def test_first_observation_deadline_and_dead_source(runtime):
+    runtime.begin_worker()
+    assert runtime.owner.view.connection_state == 'starting'
+    runtime.owner.first_deadline = 0
+    runtime.owner.poll()
+    runtime._accept()
+    assert runtime.latest.reason_code == 'diagnostics_unavailable'
+    runtime.source.close()
+    runtime.owner.poll()
+    runtime._accept()
+    assert runtime.owner.source is None
+    assert runtime.latest.reason_code == 'diagnostics_unavailable'
+
+
+@pytest.mark.parametrize('field,value', [('is_current', 1), ('connection_state', 'invented'),
+                                        ('review_issue_count', 2**40), ('updated_at', 'yesterday'),
+                                        ('classifier', {}), ('reviews', {'worker_state': 'running'})])
+def test_field_validation_rejects_malformed_observations(runtime, field, value):
     writer = runtime.begin_worker()
-    with WorkerSupervisor(multiprocessing.Process) as workers:
-        process = workers.start(_real_consumer, args=(writer, ready, release),
-                                on_exit=lambda: runtime.stop_worker(writer))
-        assert ready.wait(5)
-        assert get_mqtt_runtime_status(runtime.reader).is_operational
-        getattr(process, termination)()
-        process.join(5)
-        assert not process.is_alive()
-        workers.reap(process)
-        stopped = get_mqtt_runtime_status(runtime.reader)
-        assert stopped.connection_state == 'stopped'
-        assert not stopped.is_current
-        assert not stopped.is_operational
-        writer.record('subscribed')
-        assert get_mqtt_runtime_status(runtime.reader) == stopped
-    new = runtime.begin_worker()
-    new.record('started')
-    assert get_mqtt_runtime_status(runtime.reader).worker_generation == new.generation
+    payload = asdict(writer.read())
+    payload[field] = value
+    wire._send(runtime.source, [time.monotonic_ns(), payload])
+    runtime.owner.poll()
+    assert runtime.owner.sample is None
 
 
 def test_safe_reasons_and_secret_non_leakage(runtime, consumer, caplog):
@@ -332,44 +389,6 @@ def test_safe_reasons_and_secret_non_leakage(runtime, consumer, caplog):
     assert 'PRIVATE' not in repr(state) + repr(context) + caplog.text
 
 
-def test_unavailable_manager_fails_closed_without_interrupting_worker(runtime):
-    writer = runtime.begin_worker()
-    runtime._manager._process.kill()
-    runtime._manager._process.join(5)
-    writer.record('started')
-    state = get_mqtt_runtime_status(runtime.reader)
-    assert state.connection_state == 'unknown'
-    assert state.reason_code == 'diagnostics_unavailable'
-    assert not state.is_current
-    assert not state.is_operational
-    assert get_mqtt_runtime_status(None) == MqttRuntimeSnapshot()
-
-
-def test_supervisor_closes_manager_after_workers_and_before_reexec(monkeypatch):
-    owner = MqttRuntimeDiagnostics()
-    manager_process = owner._manager._process
-    writer = owner.begin_worker()
-    events = []
-    process = MagicMock(pid=123)
-    process.terminate.side_effect = lambda: events.append('terminate')
-    process.join.side_effect = lambda timeout=None: events.append('join')
-    def close():
-        assert not get_mqtt_runtime_status(owner.reader).is_current
-        assert events == ['terminate', 'join']
-        owner.close()
-        events.append('close')
-    def reexec():
-        assert not manager_process.is_alive()
-        assert events == ['terminate', 'join', 'close']
-    monkeypatch.setattr('app.process_control.reexec_application', reexec)
-    with WorkerSupervisor(MagicMock(return_value=process), on_workers_stopped=close) as workers:
-        workers.start(lambda: None, on_exit=lambda: owner.stop_worker(writer))
-        writer.record('connack_accepted')
-        writer.record('subscribed')
-        workers._request_shutdown(signal.SIGUSR1, None)
-    assert not manager_process.is_alive()
-
-
 def test_classifier_failure_keeps_generation_start_visible_until_supervisor_withdraws(runtime, monkeypatch):
     import speciesid
 
@@ -380,11 +399,15 @@ def test_classifier_failure_keeps_generation_start_visible_until_supervisor_with
     monkeypatch.setattr(speciesid, 'initialize_classifier', MagicMock(side_effect=ValueError('PRIVATE')))
     with patch.object(speciesid.mqtt, 'Client') as factory, pytest.raises(ValueError):
         speciesid.run_mqtt_client(writer)
-    factory.assert_not_called()
+    client = factory.return_value
+    client.connect.assert_called_once_with('broker', 1883)
+    client.socket.return_value.close.assert_called_once_with()
+    client.loop_forever.assert_not_called()
     state = get_mqtt_runtime_status(runtime.reader)
     assert state.worker_started_at is not None
     assert state.connection_state == 'starting'
-    runtime.stop_worker(writer)
+    assert state.classifier.state == 'failed'
+    runtime.stop_worker()
     assert get_mqtt_runtime_status(runtime.reader).connection_state == 'stopped'
 
 
@@ -403,14 +426,20 @@ def test_worker_entry_wires_context_without_changing_client_setup(runtime, monke
         client = factory.return_value
         client.subscribe.return_value = (0, 17)
         def connecting(*args):
-            initialize.assert_called_once()
+            initialize.assert_not_called()
             context = client.user_data_set.call_args.args[0]
             assert context.settings.host == 'broker'
             assert context.runtime.generation == writer.generation
+
+        def loop():
+            initialize.assert_called_once()
+            context = client.user_data_set.call_args.args[0]
             connect(client, context)
             assert not get_mqtt_runtime_status(runtime.reader).is_operational
             subscribe(client, context)
+
         client.connect.side_effect = connecting
+        client.loop_forever.side_effect = loop
         speciesid.run_mqtt_client(writer)
         assert factory.call_args.kwargs['callback_api_version'] is speciesid.mqtt.CallbackAPIVersion.VERSION2
         client.connect.assert_called_once_with('broker', 1883)
@@ -452,135 +481,77 @@ def test_review_snapshot_uses_generation_authority_and_safe_issues(runtime):
 
 
 @pytest.mark.usefixtures('standalone_startup_storage')
-def test_native_watchdog_withdraws_old_generation_before_starting_replacement(runtime, monkeypatch):
+@pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGUSR1])
+def test_native_watchdog_backs_off_withdraws_generations_and_stops_on_request(monkeypatch, signum):
     import speciesid
+    from tests.worker_subprocess import mock_worker_start
 
-    monkeypatch.setattr(speciesid, 'config', {
-        'mqtt': {'host': 'broker', 'topic_prefix': 'frigate'},
-        'frigate': {'frigate_url': 'http://frigate', 'camera': ['garden']},
-        'classification': {'model': 'model.tflite', 'threshold': 0.7},
-    })
+    monkeypatch.setattr(speciesid, 'config', {})
     for name in ('load_config', 'ensure_schema', 'log_system_event'):
         monkeypatch.setattr(speciesid, name, MagicMock())
-    monkeypatch.setattr(speciesid, 'MqttRuntimeDiagnostics', lambda: runtime)
-    flask = MagicMock(pid=101)
-    flask.is_alive.side_effect = [True, True, False, False]
-    old, replacement = MagicMock(pid=102), MagicMock(pid=103)
-    old.is_alive.return_value = False
-    replacement.is_alive.return_value = True
-    generations = []
-    start_states = []
-    real_begin = runtime.begin_worker
-    def begin():
-        start_states.append(get_mqtt_runtime_status(runtime.reader))
-        writer = real_begin()
-        generations.append(writer.generation)
-        return writer
-    monkeypatch.setattr(runtime, 'begin_worker', begin)
-    final = []
-    real_close = runtime.close
-    def close():
-        final.append(get_mqtt_runtime_status(runtime.reader))
-        real_close()
-    monkeypatch.setattr(runtime, 'close', close)
-    processes = iter([flask, old, replacement])
-    def factory(target, args):
-        process = next(processes)
-        if target is speciesid.run_mqtt_client:
-            writer, runtime_config, database_path = args
-            assert runtime_config is speciesid.config
-            assert database_path == speciesid.DBPATH
-            def start():
-                writer.record('started')
-                if process is old:
-                    writer.record('connack_accepted')
-                    writer.record('subscribed')
-            process.start.side_effect = start
-        else:
-            assert target is speciesid.run_webui
-            assert args[:3] == (runtime.reader, speciesid.config, speciesid.DBPATH)
-            assert isinstance(args[3], __import__('app.process_control', fromlist=['RestartCapability']).RestartCapability)
-        return process
-    monkeypatch.setattr(speciesid, 'create_worker_process', factory)
-    speciesid.main()
-    assert len(generations) == 2
-    assert generations[0] != generations[1]
-    assert start_states[1].worker_generation == generations[0]
-    assert start_states[1].connection_state == 'stopped'
-    assert not start_states[1].is_current
-    assert final[0].worker_generation == generations[1]
-    assert final[0].connection_state == 'stopped'
-    assert not final[0].is_current
-
-
-def test_start_failure_still_withdraws_generation_and_closes_resources(runtime):
-    writer = runtime.begin_worker()
-    child = MagicMock(pid=None)
-    child.start.side_effect = RuntimeError('could not start')
-    states = []
-    def closed():
-        states.append(get_mqtt_runtime_status(runtime.reader))
-    with (pytest.raises(RuntimeError),
-          WorkerSupervisor(MagicMock(return_value=child), on_workers_stopped=closed) as workers):
-        workers.start(lambda: None, on_exit=lambda: runtime.stop_worker(writer))
-    assert states[0].connection_state == 'stopped'
-    assert not states[0].is_current
-    child.terminate.assert_not_called()
-
-
-def test_manager_is_created_before_application_threads_and_remains_usable_from_them():
-    release = threading.Event()
-    default_method = multiprocessing.get_start_method()
+    monkeypatch.setattr(speciesid, 'preflight', lambda config: [])
     owner = MqttRuntimeDiagnostics()
-    writer = owner.begin_worker()
-    def application_worker():
-        writer.record('started')
-        writer.record('connack_accepted')
-        writer.record('subscribed')
-        release.set()
-    thread = threading.Thread(target=application_worker, name='mqtt-manager-regression-thread')
+    monkeypatch.setattr(speciesid, 'MqttRuntimeDiagnostics', lambda: owner)
+    flask = MagicMock(pid=101, returncode=0, poll=lambda: None, wait=lambda **_: 0)
+    now = 0.0
+    launches = []
+    lifetimes = iter([0.5] * 7 + [61.0, 0.5])
+
+    def launch(role, *args, **kwargs):
+        if role == 'webui':
+            return flask
+        launches.append(now)
+        exits_at = now + next(lifetimes)
+        return MagicMock(poll=lambda: -9 if now >= exits_at else None)
+
+    def tick(seconds):
+        nonlocal now
+        assert seconds == 0.5
+        now += seconds
+        assert now <= 157.5
+        if now == 157.5:
+            signal.getsignal(signum)(signum, None)
+
+    monkeypatch.setattr(speciesid, 'time', SimpleNamespace(monotonic=lambda: now, sleep=tick))
+    reexec = MagicMock()
+    monkeypatch.setattr(speciesid, 'reexec_application', reexec)
+    generations = []
+    observed = []
+    original = owner.begin_worker
+    def begin():
+        observed.append(owner.view)
+        generation, peer = original()
+        generations.append(generation)
+        return generation, peer
+    monkeypatch.setattr(owner, 'begin_worker', begin)
+    with mock_worker_start(launch):
+        speciesid.main()
+    assert launches == [0, 1.5, 4, 8.5, 17, 33.5, 64, 94.5, 156.5]
+    assert reexec.call_count == (signum == signal.SIGUSR1)
+    assert len(set(generations)) == len(launches)
+    for withdrawn, generation in zip(observed[1:], generations[:-1], strict=True):
+        assert withdrawn.worker_generation == generation
+        assert withdrawn.connection_state == 'stopped'
+        assert not withdrawn.is_current
+    assert owner.view.worker_generation == generations[-1]
+    assert owner.view.connection_state == 'stopped'
+    assert owner.source is None
+
+
+def test_relay_backpressure_does_not_block_core_or_refresh_stale_input():
+    owner = MqttRuntimeDiagnostics()
+    peer = owner.web_channel()
+    generation, source = owner.begin_worker()
+    writer = MqttRuntimeWriter(generation)
     try:
-        # Match native ownership: create the manager first, then run application
-        # work. No subsequent diagnostic operation may fork the threaded caller.
-        with patch('os.fork', side_effect=AssertionError('Diagnostics must not fork after startup')):
-            thread.start()
-            assert release.wait(5)
-            assert get_mqtt_runtime_status(owner.reader).is_operational
-            owner.stop_worker(writer)
-            assert not get_mqtt_runtime_status(owner.reader).is_current
-            thread.join(timeout=5)
-            owner.close()
-        assert multiprocessing.get_start_method() == default_method
+        source.setblocking(False)
+        frame = [time.monotonic_ns(), asdict(writer.read())]
+        started = time.monotonic()
+        for _ in range(100):
+            wire._send(source, frame)
+            owner.poll()  # Flask deliberately never drains its socket.
+        assert time.monotonic() - started < 2
     finally:
+        peer.close()
+        source.close()
         owner.close()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-
-
-@pytest.mark.parametrize('setup_required', [False, True])
-@pytest.mark.usefixtures('standalone_startup_storage')
-def test_native_supervisor_creates_diagnostics_before_any_worker(runtime, monkeypatch, setup_required):
-    import speciesid
-
-    order = []
-    monkeypatch.setattr(speciesid, 'config', {})
-    monkeypatch.setattr(speciesid, 'load_config', lambda: None)
-    monkeypatch.setattr(speciesid, 'ensure_schema', lambda path: None)
-    monkeypatch.setattr(speciesid, 'log_system_event', MagicMock())
-    monkeypatch.setattr(speciesid, 'preflight', lambda config: ['setup'] if setup_required else [])
-    def diagnostics():
-        order.append('diagnostics')
-        return runtime
-    monkeypatch.setattr(speciesid, 'MqttRuntimeDiagnostics', diagnostics)
-    def process(target, args):
-        assert order[0] == 'diagnostics'
-        order.append(target.__name__)
-        child = MagicMock(pid=123)
-        child.is_alive.return_value = False
-        return child
-    monkeypatch.setattr(speciesid, 'create_worker_process', process)
-    speciesid.main()
-    expected = ['diagnostics', 'run_webui']
-    if not setup_required:
-        expected.append('run_mqtt_client')
-    assert order == expected

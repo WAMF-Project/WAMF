@@ -26,8 +26,10 @@ def _owned_by(parent_pid):
 
 
 def main():
-    if len(sys.argv) != 3 or not _owned_by(int(sys.argv[1])):
+    if len(sys.argv) != 4 or not _owned_by(int(sys.argv[1])):
         return 2
+    # Keep the inherited open-file-description lease through process exit.
+    os.set_inheritable(int(sys.argv[3]), False)
     from app.db_inspection import inspect_database
 
     result = inspect_database(sys.argv[2], check_integrity=True)

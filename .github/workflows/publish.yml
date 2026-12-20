@@ -40,7 +40,19 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Build image
-        run: docker build -t wamf:release-candidate .
+        run: docker build --platform linux/amd64 -t wamf:release-candidate .
+
+      - name: Validate image runtime
+        run: |
+          docker run --rm --network none wamf:release-candidate python -c '
+          import sys
+          import sysconfig
+          from ai_edge_litert.interpreter import Interpreter
+
+          assert sys.version_info[:3] == (3, 14, 11)
+          assert not sysconfig.get_config_var("Py_GIL_DISABLED")
+          Interpreter(model_path="model.tflite").allocate_tensors()
+          '
 
       - name: Scan image for critical vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0

@@ -6,11 +6,12 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
-from app.process_control import APPLICATION_CONTEXT, WorkerSupervisor, initialize_worker
-from app.process_helpers import child_pids
+from app.native_worker import _watch_core
+from app.process_control import WorkerSupervisor, initialize_worker
 
 
 def termination_worker(root, ready):
@@ -25,8 +26,8 @@ def termination_worker(root, ready):
 
     signal.signal(signal.SIGTERM, stop)
     try:
-        ready.send_bytes(b'ready')
-        ready.close()
+        os.write(ready, b'1')
+        os.close(ready)
         while True:
             time.sleep(.01)
     finally:
@@ -38,51 +39,40 @@ def termination_worker(root, ready):
 def stubborn_worker(ready):
     initialize_worker('mqtt')
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    ready.send_bytes(b'ready')
-    ready.close()
+    os.write(ready, b'1')
+    os.close(ready)
     while True:
         time.sleep(.01)
 
 
 def controller(root, mode):
     root = Path(root)
-    receiver, sender = APPLICATION_CONTEXT.Pipe(duplex=False)
+    receiver, sender = os.pipe()
+    with WorkerSupervisor() as supervisor:
+        read_lifeline = supervisor.lifeline[0]
+        process = subprocess.Popen([sys.executable, '-B', '-m', 'tests.native_process_scenarios',
+                                    str(root), 'worker', mode, str(read_lifeline), str(sender)],
+                                   pass_fds=(read_lifeline, sender))
+        supervisor.children[process] = .05 if mode == 'stubborn' else 4
+        os.close(sender)
+        with os.fdopen(receiver, 'rb') as readiness:
+            assert readiness.read(1) == b'1'
+        (root / 'processes.json').write_text(json.dumps({'worker': process.pid, 'helpers': []}))
+        if mode == 'death':
+            os._exit(0)
+        if mode == 'term':
+            process.terminate()
+            deadline = time.monotonic() + 3
+            while not (root / 'cleanup-started').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (root / 'cleanup-started').exists()
     if mode == 'stubborn':
-        with WorkerSupervisor(APPLICATION_CONTEXT.Process) as supervisor:
-            process = supervisor.start(stubborn_worker, args=(sender,), shutdown_grace_seconds=.05)
-            sender.close()
-            assert receiver.poll(8)
-            assert receiver.recv_bytes() == b'ready'
-            receiver.close()
-            (root / 'processes.json').write_text(json.dumps({'worker': process.pid, 'helpers': sorted(child_pids() - {process.pid})}))
-        assert process.exitcode == -signal.SIGKILL
+        assert process.returncode == -signal.SIGKILL
         (root / 'kill-confirmed').write_text('yes')
         (root / 'cleanup-finished').write_text('yes')
-        return
-    process = APPLICATION_CONTEXT.Process(target=termination_worker, args=(root, sender))
-    process.start()
-    sender.close()
-    assert receiver.poll(8)
-    assert receiver.recv_bytes() == b'ready'
-    receiver.close()
-    (root / 'processes.json').write_text(json.dumps({'worker': process.pid, 'helpers': sorted(child_pids() - {process.pid})}))
-    if mode == 'death':
-        os._exit(0)
-    try:
-        process.terminate()
-        deadline = time.monotonic() + 3
-        while not (root / 'cleanup-started').exists() and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert (root / 'cleanup-started').exists()
-        process.terminate()
-        process.join(timeout=4)
-        assert process.exitcode == 0
+    else:
+        assert process.returncode == 0
         assert (root / 'cleanup-finished').exists()
-    finally:
-        if process.is_alive():
-            process.kill()
-        process.join(timeout=3)
-        assert not process.is_alive()
 
 
 def _scenario(root, die):
@@ -92,7 +82,7 @@ def _scenario(root, die):
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     mode = 'death' if die is True else 'term' if die is False else die
-    process = subprocess.Popen([sys.executable, '-B', '-m', 'tests.spawn_scenarios',
+    process = subprocess.Popen([sys.executable, '-B', '-m', 'tests.native_process_scenarios',
                                 str(root), mode],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, start_new_session=True)
@@ -148,4 +138,12 @@ def stubborn_shutdown_scenario(root):
 
 
 if __name__ == '__main__':
-    controller(sys.argv[1], sys.argv[2])
+    root, mode, *child = sys.argv[1:]
+    if mode == 'worker':
+        scenario, lifeline, sender = child
+        threading.Thread(target=_watch_core, args=(int(lifeline),), daemon=True).start()
+        if scenario == 'stubborn':
+            stubborn_worker(int(sender))
+        termination_worker(Path(root), int(sender))
+    else:
+        controller(root, mode)

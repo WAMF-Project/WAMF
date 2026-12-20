@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from app.config_normalization import normalize_config
 from app.config_validation import validate_config
-from app.mqtt_runtime import MqttRuntimeSnapshot
+from app.mqtt_runtime import CONNECTIONS, SUBSCRIPTIONS, MqttRuntimeSnapshot
 from app.mqtt_settings import mqtt_settings_from_config
 from app.retention_schedule import parse_retention_schedule
 from app.review_runtime import ISSUE_CODES, ReviewRuntimeSnapshot
@@ -69,10 +69,8 @@ def build_mqtt_presentation(snapshot, config):
         and (snapshot.worker_generation is None or isinstance(snapshot.worker_generation, str))
         and isinstance(snapshot.connection_state, str)
         and isinstance(snapshot.subscription_state, str)
-        and snapshot.connection_state in {
-            'unknown', 'starting', 'subscribing', 'connected', 'reconnecting', 'disconnected', 'stopped',
-        }
-        and snapshot.subscription_state in {'unknown', 'pending', 'subscribed', 'failed'}
+        and snapshot.connection_state in CONNECTIONS
+        and snapshot.subscription_state in SUBSCRIPTIONS
     )
     state = snapshot if valid else MqttRuntimeSnapshot()
     status, tone, online = 'Unknown', 'neutral', None
@@ -82,6 +80,11 @@ def build_mqtt_presentation(snapshot, config):
         freshness = 'Saved MQTT connection settings require attention'
     elif ready is None:
         freshness = 'Saved configuration is unavailable'
+    elif state.reason_code == 'diagnostics_unavailable':
+        freshness = 'Runtime diagnostics are unavailable'
+    elif state.reason_code == 'diagnostics_stale':
+        status, tone = 'Stale', 'warning'
+        freshness = 'MQTT worker observations have expired'
     elif state.worker_generation and (state.connection_state == 'stopped' or not state.is_current):
         status, tone = 'Stale', 'warning'
         freshness = 'Worker stopped; previous observations are historical'

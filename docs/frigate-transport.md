@@ -128,12 +128,11 @@ c-ares 1.34.9. pycares owns native resolver work and a daemon channel-cleanup
 thread; WAMF does not manage those threads. Closure schedules library-owned
 channel destruction; resource tests check that descriptors do not accumulate.
 
-Docker remains `python:3.11-slim`; CI also uses Python 3.11. The implementation
-uses asyncio APIs available in 3.11. Compatible Linux x86_64 Python 3.11 wheel
-sets were downloaded during feasibility testing. Development/tests use Bird-Lab's
-`.venv312`. No custom native build or Docker migration is required. Docker runtime,
-other architectures and TLS-to-proxy (HTTPS proxy URL) connections still need
-deployment validation. HTTPS requests through a local HTTP CONNECT proxy are tested.
+Kingfisher uses standard CPython 3.14.11 in Docker and CI, and Bird-Lab development
+and tests use `.venv314`. Earlier Linux x86_64 feasibility testing also confirmed
+Python 3.11 wheel availability. HTTPS requests through a local HTTP CONNECT
+proxy are covered. TLS-to-proxy (HTTPS proxy URL) connections and other
+architectures remain unqualified.
 
 `tests/test_frigate_transport_network.py` uses controlled local HTTP/DNS/TLS
 endpoints in disposable children, bounded by `tests/worker_subprocess.py` parent

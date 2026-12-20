@@ -258,13 +258,14 @@ def _source_identity(bound_path):
             os.close(descriptor)
 
 
-def _inspect_source(path, operation):
+def _inspect_source(path, operation, lease_fd):
     """Own/reap a fresh interpreter, isolating #52's raw header read/close."""
     operation.check()
+    # This copy retains the flock if the online or exclusive owner dies first.
     process = subprocess.Popen(
-        [sys.executable, '-B', '-m', 'app.database_backup_probe', str(os.getpid()), str(path)],
+        [sys.executable, '-B', '-m', 'app.database_backup_probe', str(os.getpid()), str(path), str(lease_fd)],
         cwd=Path(__file__).resolve().parent.parent,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, pass_fds=(lease_fd,),
     )
     try:
         while True:
@@ -379,8 +380,8 @@ def create_backup(bound_database_path, backup_root, *, lifecycle_owner=None, **k
     try:
         if lifecycle_owner is not None:
             require_exclusive(lifecycle_owner, bound_database_path)
-        with database_consumer(bound_database_path, lifecycle_owner=lifecycle_owner):
-            return _create_backup(bound_database_path, backup_root,
+        with database_consumer(bound_database_path, lifecycle_owner=lifecycle_owner) as lease:
+            return _create_backup(bound_database_path, backup_root, lease.descriptor,
                                   _offline_guard=lifecycle_owner is not None, **kwargs)
     except DatabaseLifecycleError:
         now = _utc_now()
@@ -390,7 +391,7 @@ def create_backup(bound_database_path, backup_root, *, lifecycle_owner=None, **k
         _creating_backup.reset(token)
 
 
-def _create_backup(bound_database_path, backup_root, *, _offline_guard=False, timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+def _create_backup(bound_database_path, backup_root, lease_fd, *, _offline_guard=False, timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
                   page_batch=DEFAULT_PAGE_BATCH, cancelled=None, progress=None):
     """Back up the caller's absolute, bound path without reading configuration.
 
@@ -412,7 +413,7 @@ def _create_backup(bound_database_path, backup_root, *, _offline_guard=False, ti
         with backup_operation_guard(allow_reentry=_offline_guard), _source_identity(bound_database_path) as (source_path, info, unchanged):
             if info.st_size > package.MAX_DATABASE_BYTES:
                 raise _Abort(BackupCode.TOO_LARGE)
-            source_inspection = _inspect_source(source_path, operation)
+            source_inspection = _inspect_source(source_path, operation, lease_fd)
             operation.check()
             if source_inspection.error_category == InspectionError.UNSUPPORTED_JOURNAL_MODE:
                 raise _Abort(BackupCode.WAL_UNSUPPORTED)

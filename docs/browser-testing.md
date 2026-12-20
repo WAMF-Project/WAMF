@@ -1,7 +1,7 @@
 # Browser QA
 
 Playwright is **development/QA-only**. Node and Chromium are not required on
-deployed WAMF systems. Nothing here starts WAMF or changes Python dependencies.
+deployed WAMF systems. Browser QA does not change Python dependencies.
 Use Node 22 or newer (Bird-Lab currently uses Node 22).
 
 From the repository root:
@@ -14,10 +14,18 @@ npm run test:browser:headed   # requires a graphical display
 npm run browser:screenshots
 ```
 
-Tests target the already-running UI. The default `http://localhost:7767` was
+By default, tests target the already-running UI. The URL `http://localhost:7767` was
 verified against Bird-Lab's canonical runtime configuration and HTTP response.
 Set `WAMF_BASE_URL` for a different instance, including its scheme and port.
-There is no Flask import, server startup, or direct configuration access in Node.
+For tests that need the disposable Flask fixture, including database workflow
+tests, run:
+
+```sh
+WAMF_BROWSER_ISOLATED=1 npm run test:browser
+```
+
+The fixture and database helpers use `.venv314/bin/python` (CPython 3.14.11).
+Set `WAMF_BROWSER_PYTHON` to select another compatible development interpreter.
 
 ## Admin authentication
 

@@ -66,7 +66,7 @@ while remaining compatible with the original Frigate-based bird detection workfl
 - GitHub Container Registry images
 - Automated CI pipeline
 - Vulnerability scanning
-- Python 3.12 primary runtime for Kingfisher
+- Python 3.14 primary runtime for Kingfisher
 - Modern Flask-based web UI
 
 ---
@@ -341,7 +341,10 @@ for the downloadable model's source, packaging, and licence details.
 
 # Docker Compose
 
-Build and run the current checkout:
+Docker is the recommended deployment method. The supported container target is
+Linux/AMD64. The registry-backed `docker-compose.yml` selects the published
+`ghcr.io/wamf-project/wamf:0.4.3` release. To try the Python 3.14 candidate from
+this checkout, use the source-build example:
 
 ```bash
 docker compose -f docker-compose.yml.example up -d --build
@@ -354,23 +357,29 @@ Config, database, and media persist in `./config`, `./data`, and `./media`, moun
 beneath `/app`. See [Docker installation and testing](docs/docker-testing.md) for
 setup, existing-install migration, and validation details.
 
+Both Compose files set a 45-second stop grace period. If you use `docker run`,
+set `--stop-timeout 45` when creating the container. Recreate an existing
+container to apply the new timeout, using the same persistent mounts.
+
 ---
 
 # Native installation and development
 
-Python 3.12 is the primary and recommended native runtime for WAMF 0.5.0
-Kingfisher. Python 3.11 is retained temporarily as a compatibility fallback
-during development. Docker and CI currently still use Python 3.11.
+Native installation is supported on Linux/AMD64 with separately provisioned
+standard CPython 3.14 and `venv` support. The qualified version is 3.14.11.
+Keep Ubuntu's system Python in place and select the separate interpreter
+explicitly. The commands below assume it is available as `python3.14`. Use its
+absolute path if it is outside your `PATH`.
 
 ```bash
-python3.12 -m venv .venv &&
-  sh scripts/bootstrap-pip.sh .venv/bin/python &&
-  .venv/bin/python -m pip install -r requirements.txt
+python3.14 -m venv .venv314 &&
+  sh scripts/bootstrap-pip.sh .venv314/bin/python &&
+  .venv314/bin/python -m pip install -r requirements.txt --only-binary=:all:
 ```
 
 Run these commands from the repository root. The chained commands stop before
 application dependency installation if venv creation, pip upgrade or exact
-version verification fails. After success, activate with `source .venv/bin/activate`.
+version verification fails. After success, activate with `source .venv314/bin/activate`.
 
 `constraints-tooling.txt` is the canonical source of the pip and optional Ruff
 versions. It is a constraints file: select each tool separately, and do not
@@ -393,15 +402,12 @@ installer remains an alternative; pip supports targeting such environments with
 development, also install the canonical developer manifest in the same venv:
 
 ```bash
-sh scripts/bootstrap-pip.sh .venv/bin/python &&
-  .venv/bin/python -m pip install -r requirements-dev.txt
+sh scripts/bootstrap-pip.sh .venv314/bin/python &&
+  .venv314/bin/python -m pip install -r requirements-dev.txt --only-binary=:all:
 ```
 
-Use the same bootstrap-first sequence before dependency installation when
-upgrading an existing native installation, substituting its venv interpreter.
-
-Bird-Lab development uses the existing Python 3.12 `.venv312`; run its tests with
-`.venv312/bin/python -m pytest tests/ -v` without rebuilding that environment.
+Bird-Lab development uses `.venv314`. Run tests with `make test` or
+`.venv314/bin/python -m pytest -q`.
 Dependency pins reflect the validated runtime
 closure; update them only as part of a separately validated dependency change.
 Playwright/browser QA remains npm-based;
@@ -412,7 +418,7 @@ dependencies in a separate tooling environment:
 
 ```bash
 tooling_venv="$HOME/.local/share/wamf-tooling"
-python3.12 -m venv "$tooling_venv" &&
+python3.14 -m venv "$tooling_venv" &&
   sh scripts/bootstrap-pip.sh "$tooling_venv/bin/python" &&
   "$tooling_venv/bin/python" -m pip --disable-pip-version-check install \
     --index-url https://pypi.org/simple --only-binary=:all: --no-deps \
@@ -435,7 +441,7 @@ See [Secret scanning](docs/secret-scanning.md) for local setup, scan scopes and 
 Run the native application:
 
 ```bash
-python speciesid.py
+.venv314/bin/python speciesid.py
 ```
 
 On first native start, WAMF creates `config/config.yml` from the native example
@@ -502,12 +508,23 @@ bird event. This message follows the broker subscription acknowledgement.
 MQTT retained deliveries are skipped explicitly. The first live `new` bird event
 on the configured topic and camera is processed, including after a cold start.
 
-Run tests:
+## Native upgrade and rollback
 
-```bash
-pytest tests/ -v
+Create `.venv314` alongside the existing environment. Keep the previous WAMF
+code, interpreter, virtual environment, and service definition available for
+rollback. Stop the old instance and take a consistent backup of configuration,
+secrets, the database, and media, including paths outside the checkout.
 
-```
+For systemd, switch `ExecStart` to the absolute path to `.venv314/bin/python` and
+the new checkout's `speciesid.py`. Preserve the service user, configuration
+selection, environment overrides, and storage paths. Keep the existing
+90-second stop timeout. Verify startup, credentials, database and media access,
+and Admin restart before retiring the rollback copy.
+
+To roll back, stop the new instance and restore the previous code and startup
+command. If the older release cannot read the resulting configuration or
+database, restore the matching pre-upgrade backup before starting it. Run only
+one instance against the database during either transition.
 
 ---
 

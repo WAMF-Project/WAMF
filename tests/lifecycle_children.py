@@ -3,10 +3,12 @@
 import builtins
 import json
 import os
+import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from tests.worker_subprocess import mock_web_listener, mock_worker_start
 
 
 def _restart_state(generation=None):
@@ -34,6 +36,7 @@ def _restart_state(generation=None):
 
 def _restart_fixture(context):
     import time
+    from datetime import date
     from unittest.mock import MagicMock
 
     import yaml
@@ -47,6 +50,8 @@ def _restart_fixture(context):
         def disconnect(self): pass
         def loop_forever(self):
             record('worker', role='mqtt')
+            if context['exit_mqtt']:
+                raise SystemExit(17)
             while True: time.sleep(1)
     mqtt.Client = Client
     from app.frigate_client import FrigateClient, FrigateReviewError
@@ -57,11 +62,11 @@ def _restart_fixture(context):
     health.start_health_monitor = lambda **kwargs: None
     health.frigate_health_cache.get = lambda *args, **kwargs: {'online': True, 'degraded': False}
     health.probe_mqtt_connection = lambda *args, **kwargs: MagicMock(success=True)
-    from flask import Flask
-
-    def serve(self, **kwargs):
+    def serve(self, host, port):
         import webui
         from app.process_control import INSTANCE_ID
+
+        assert webui.config['local_metadata']['installed_on'] == date(2026, 12, 20)
         record('worker', role='flask', instance_id=INSTANCE_ID)
         if not (generation == 0 and os.environ.get('INITIAL_SETUP')):
             deadline = time.monotonic() + 10
@@ -95,8 +100,16 @@ def _restart_fixture(context):
                 status = client.get('/admin/config/restart-status')
                 assert status.json['instance_id'] == INSTANCE_ID
                 record('ui-ready', instance_id=INSTANCE_ID)
-        while True: time.sleep(1)
-    Flask.run = serve
+    return mock_web_listener_once(serve, persistent=True)
+
+
+def _assert_no_snapshot_descriptor():
+    for fd in os.listdir('/proc/self/fd'):
+        try:
+            target = os.readlink('/proc/self/fd/' + fd)
+        except FileNotFoundError:
+            continue
+        assert not target.startswith('/memfd:wamf-worker-config')
 
 
 def _shutdown_fixture(context):
@@ -111,14 +124,26 @@ def _shutdown_fixture(context):
     wamf_paths.REPO_ROOT = Path(os.environ['WHOSATMYFEEDER_CONFIG']).parent
 
 
-    def worker(role):
-        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
-        assert (callable(signal.getsignal(signal.SIGTERM)) if role == 'mqtt'
-                else signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
-        record = json.dumps({'role': role, 'pid': os.getpid(), 'ppid': os.getppid()}) + '\n'
+    recover = os.environ.get('RECOVER_SNAPSHOTS') == '1'
+
+    def record_worker(role, active):
+        if recover:
+            _assert_no_snapshot_descriptor()
+            repo = Path(__file__).resolve().parents[1]
+            check = (f'import sys; sys.path.insert(0, {str(repo)!r}); '
+                     'from tests.lifecycle_children import _assert_no_snapshot_descriptor; '
+                     '_assert_no_snapshot_descriptor()')
+            subprocess.run([sys.executable, '-I', '-B', '-c', check],
+                           close_fds=False, check=True, timeout=3)
+        record = json.dumps({'role': role, 'pid': os.getpid(), 'ppid': os.getppid(), 'active': active}) + '\n'
         fd = os.open(os.environ['WORKER_PIDS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        os.write(fd, record.encode())
-        os.close(fd)
+        with os.fdopen(fd, 'w') as output:
+            output.write(record)
+
+    def worker(role, active=None):
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        assert callable(signal.getsignal(signal.SIGTERM))
+        record_worker(role, active)
         if role == 'mqtt' and os.environ.get('CRASH_ONCE'):
             try:
                 fd = os.open(os.environ['CRASH_ONCE'], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -127,6 +152,8 @@ def _shutdown_fixture(context):
             else:
                 os.close(fd)
                 return
+        if role == 'flask':
+            return
         try:
             while True:
                 time.sleep(1)
@@ -137,8 +164,6 @@ def _shutdown_fixture(context):
                 time.sleep(.3)
                 (root / 'mqtt-cleanup-finished').write_text('yes')
 
-    from flask import Flask
-    Flask.run = lambda self, **kwargs: worker('flask')
     import paho.mqtt.client as mqtt
     class Client:
         def __init__(self, *args, **kwargs):
@@ -148,7 +173,9 @@ def _shutdown_fixture(context):
         def connect(self, *args):
             pass
         def loop_forever(self):
-            worker('mqtt')
+            import speciesid
+
+            worker('mqtt', speciesid.config['frigate']['camera'])
     mqtt.Client = Client
     from app.frigate_client import FrigateClient, FrigateReviewError
     def no_review_network(*args, **kwargs):
@@ -156,15 +183,40 @@ def _shutdown_fixture(context):
     FrigateClient._review_request = no_review_network
     from app import health
     health.start_health_monitor = lambda **kwargs: None
+    if recover:
+        from threading import Event
+
+        from app import retention_scheduler
+
+        class Scheduler:
+            next_run_time = None
+
+            def __init__(self, schedule, config, *, work_tracker):
+                self.active = config['retention']['schedule']['time']
+                self.stopped = Event()
+
+            def get_job(self, job_id):
+                return self
+
+            def start(self):
+                record_worker('retention', self.active)
+                assert self.stopped.wait(25)
+
+            def shutdown(self, wait):
+                self.stopped.set()
+
+        run_scheduler_child = retention_scheduler.run_scheduler_child
+        retention_scheduler.run_scheduler_child = lambda config: run_scheduler_child(
+            config, scheduler_factory=Scheduler,
+        )
+    return mock_web_listener_once(lambda *_: worker('flask'), persistent=True)
 
 
 def _setup_fixture(context):
-    from flask import Flask
-
     passwords = context['passwords']
     original_print = print
-    def serve_admin(self, **kwargs):
-        assert kwargs['port'] == 7767
+    def serve_admin(self, host, port):
+        assert port == 7767
         from pathlib import Path
 
         import yaml
@@ -172,7 +224,7 @@ def _setup_fixture(context):
         from app import bootstrap, health
         from app.config_editor import get_config_path
         from app.config_migration import CURRENT_CONFIG_VERSION, LEGACY_MQTT_LEAVES
-        # This flag is set by the real run_webui before Flask.run.
+        # This flag is set by the real run_webui before entering the request loop.
         assert health._detection_worker_enabled is False
         password = passwords[0] if passwords else os.environ['TEST_ADMIN_PASSWORD']
         self.config['TESTING'] = True
@@ -215,32 +267,66 @@ def _setup_fixture(context):
                 assert saved['admin'] == original_admin
                 assert bootstrap.preflight(saved) == []
         original_print('SETUP_UI_VERIFIED', flush=True)
-    Flask.run = serve_admin
+    return mock_web_listener(serve_admin)
 
 
-def child_entry(target_name, args, kind, context):
+def mock_web_listener_once(serve, *, persistent=False):
+    import signal
+    import time
+
+    class Listener:
+        def __init__(self, host, port, app):
+            self.args = app, host, port
+            self.served = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def handle_request(self):
+            if not self.served:
+                self.served = True
+                serve(*self.args)
+                if not persistent:
+                    signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            time.sleep(0.02)
+
+    return patch('werkzeug.serving.ThreadedWSGIServer', Listener)
+
+
+def child_entry():
     import wamf_paths
-    config_path = os.environ.get('WHOSATMYFEEDER_CONFIG')
-    wamf_paths.REPO_ROOT = Path(config_path).parent if config_path else Path.cwd()
+    from app import native_worker
+    from app.classifier_runtime import ClassifierRuntimeSnapshot
+
+    context = json.loads(os.environ['LIFECYCLE_FIXTURE'])
+    wamf_paths.REPO_ROOT = Path(context['storage'])
     fixtures = {'restart': _restart_fixture, 'shutdown': _shutdown_fixture, 'setup': _setup_fixture}
-    fixtures[kind](context)
+    listener = fixtures[context['kind']](context)
     import speciesid
-    assert target_name in ('run_webui', 'run_mqtt_client', 'run_scheduler_child')
-    getattr(speciesid, target_name)(*args)
+    with listener, patch.object(speciesid, 'initialize_worker_classifier',
+                                return_value=ClassifierRuntimeSnapshot()):
+        return native_worker.main()
+
+
+def child_pids():
+    return set(map(int, Path(f'/proc/self/task/{os.getpid()}/children').read_text().split()))
 
 
 def launch(kind):
-    from app.process_helpers import reap_reexec_helpers
-    reap_reexec_helpers()
     import wamf_paths
+
     config_path = os.environ.get('WHOSATMYFEEDER_CONFIG')
     wamf_paths.REPO_ROOT = Path(config_path).parent if config_path else Path.cwd()
-    context = {}
+    context = {'kind': kind, 'storage': str(wamf_paths.REPO_ROOT)}
     if kind == 'restart':
         generation, record, _ = _restart_state()
         record('parent', interpreter=sys.executable, argv=sys.orig_argv,
                config_path=os.environ['WHOSATMYFEEDER_CONFIG'], marker=os.environ['ENV_MARKER'])
         context['generation'] = generation
+        context['exit_mqtt'] = generation == 0 and os.environ.get('MQTT_EXIT_BEFORE_RESTART') == '1'
     from app.bootstrap import prepare_native_startup
     passwords = []
     original_print = print
@@ -253,29 +339,63 @@ def launch(kind):
     if kind == 'setup':
         context['passwords'] = passwords
     import speciesid
-    from app.process_control import APPLICATION_CONTEXT
-    def factory(target, args):
-        return APPLICATION_CONTEXT.Process(target=child_entry, args=(target.__name__, args, kind, context))
-    speciesid.create_worker_process = factory
+
     if kind == 'setup' and os.environ.get('TEST_NORMAL_START'):
-        with patch.object(speciesid, 'create_worker_process') as process:
-            process.return_value.is_alive.return_value = False
+        factory = MagicMock(side_effect=lambda *a, **k: MagicMock(
+            poll=MagicMock(return_value=0), wait=MagicMock(return_value=0), returncode=0))
+        with mock_worker_start(factory):
             speciesid.main()
-            assert [call.kwargs['target'].__name__ for call in process.call_args_list] == ['run_webui', 'run_mqtt_client']
-            assert process.return_value.start.call_count == 2
+        assert [call.args[0] for call in factory.call_args_list] == ['webui', 'mqtt']
         print('NORMAL_WORKERS_VERIFIED', flush=True)
-    else:
-        if kind == 'restart':
-            from app.process_helpers import child_pids
-            original_handoff = speciesid.helper_handoff
-            @contextmanager
-            def handoff(previous):
-                record('helpers', pids=sorted(child_pids() - previous))
-                with original_handoff(previous):
-                    yield
-            speciesid.helper_handoff = handoff
-        status = speciesid.main()
-        if kind == 'restart':
-            record('final_helpers', pids=sorted(child_pids()))
-        if status:
-            raise SystemExit(status)
+        return
+
+    original_popen = subprocess.Popen
+    module = __name__
+    repo = str(Path(speciesid.__file__).parent)
+    def popen(command, **kwargs):
+        if len(command) > 3 and command[3].endswith('/app/native_worker.py'):
+            # Fixture bindings enter the test child only. The production launcher,
+            # bootstrap, worker dispatch and capability handling still execute.
+            code = (f'import sys; sys.path.insert(0, {repo!r}); '
+                    f'from {module} import child_entry; raise SystemExit(child_entry() or 0)')
+            command = [*command[:3], '-c', code, *command[4:]]
+            keys = ('LIFECYCLE_LOG', 'RESTART_COUNT', 'ADMIN_ACTION', 'INITIAL_SETUP',
+                    'WORKER_PIDS', 'CRASH_ONCE', 'REPEAT_TERM', 'RECOVER_SNAPSHOTS',
+                    'TEST_ADMIN_PASSWORD', 'TEST_APPLY_CONFIG')
+            kwargs['env'].update({key: os.environ[key] for key in keys if key in os.environ},
+                                 LIFECYCLE_FIXTURE=json.dumps(context))
+        return original_popen(command, **kwargs)
+
+    def reexec():
+        record('helpers', pids=sorted(child_pids()))
+        from app.process_control import reexec_application
+        reexec_application()
+
+    if kind == 'restart':
+        speciesid.reexec_application = reexec
+
+    def restart_after_exit(supervisor):
+        from select import select
+
+        mqtt = next(child for child in supervisor.children if child is not supervisor.web_worker)
+        pidfd = os.pidfd_open(mqtt.pid)
+        try:
+            assert select([pidfd], [], [], 10)[0], 'MQTT child did not exit'
+        finally:
+            os.close(pidfd)
+        assert mqtt.returncode is None, 'MQTT should still be tracked and unreaped'
+        assert select([supervisor.restart_receiver], [], [], 10)[0], 'Admin restart was not sent'
+        poll_restart(supervisor)
+        assert supervisor.restart_requested
+
+    with patch('app.process_control.subprocess.Popen', side_effect=popen):
+        if context.get('exit_mqtt'):
+            poll_restart = speciesid.WorkerSupervisor.poll_restart
+            with patch.object(speciesid.WorkerSupervisor, 'poll_restart', restart_after_exit):
+                status = speciesid.main()
+        else:
+            status = speciesid.main()
+    if kind == 'restart':
+        record('final_helpers', pids=sorted(child_pids()))
+    if status:
+        raise SystemExit(status)

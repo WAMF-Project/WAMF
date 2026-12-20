@@ -1,12 +1,3 @@
-from app.bootstrap import DEFAULT_PORT, REPO_ROOT, preflight, prepare_native_startup
-
-# Configuration bootstrap belongs exclusively to the native parent.
-if __name__ == "__main__":
-    from app.process_helpers import reap_reexec_helpers
-
-    reap_reexec_helpers()
-    prepare_native_startup()
-
 import json
 import logging
 import signal
@@ -15,7 +6,7 @@ import sys
 import threading
 import time
 import warnings
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -32,6 +23,7 @@ from app.archive_media import (
     archive_snapshot,
     cleanup_unreferenced_archive,
 )
+from app.bootstrap import DEFAULT_PORT, REPO_ROOT, preflight, prepare_native_startup
 from app.classifier_model import (
     LEGACY_BACKGROUND_INDEX,
     ModelValidationError,
@@ -49,25 +41,27 @@ from app.media_coordination import media_activity_guard
 from app.model_registry import resolve_classifier_model
 from app.model_validation import validate_model_artifact
 from app.mqtt_connection import configure_mqtt_client
-from app.mqtt_runtime import MqttRuntimeDiagnostics, get_mqtt_runtime_status
+from app.mqtt_runtime import (
+    MqttRuntimeDiagnostics,
+    MqttRuntimeSnapshot,
+    get_mqtt_runtime_status,
+    publish_mqtt,
+)
 from app.mqtt_settings import MqttSettings, mqtt_settings_from_config
-from app.process_control import APPLICATION_CONTEXT, WorkerSupervisor, initialize_worker
-from app.process_helpers import child_pids, helper_handoff
+from app.process_control import WorkerSupervisor, initialize_worker, reexec_application
 from app.queries import get_common_name, get_scientific_name
 from app.retention_schedule import parse_retention_schedule
 from app.retention_scheduler import (
     SHUTDOWN_GRACE_SECONDS as RETENTION_SCHEDULER_SHUTDOWN_GRACE_SECONDS,
 )
-from app.retention_scheduler import (
-    build_scheduler_config_snapshot,
-    run_scheduler_child,
-)
+from app.retention_scheduler import build_scheduler_config_snapshot
 from app.review_aggregation import ReviewAggregator
 from app.review_ingestion import (
     ReviewInputError,
     decode_payload,
     ingest_event,
     ingest_review,
+    write_failure_details,
 )
 from app.review_reconciliation import ReviewReconciler
 from app.system_events import log_system_event
@@ -102,10 +96,13 @@ MAX_SNAPSHOT_DIMENSION = 8192
 # preflight below because it allocates a canvas before emitting its warning.
 Image.MAX_IMAGE_PIXELS = MAX_SNAPSHOT_PIXELS
 warnings.filterwarnings('error', category=Image.DecompressionBombWarning)
+MQTT_RESTART_INITIAL_SECONDS = 1.0
+MQTT_RESTART_MAX_SECONDS = 30.0
+MQTT_RESTART_STABLE_SECONDS = 60.0
 SCHEDULER_RESTART_INITIAL_SECONDS = 5.0
-create_worker_process = APPLICATION_CONTEXT.Process
 SCHEDULER_RESTART_MAX_SECONDS = 60.0
 SCHEDULER_RESTART_STABLE_SECONDS = 300.0
+WEBUI_SHUTDOWN_GRACE_SECONDS = 30.0
 SCHEDULER_PARENT_SHUTDOWN_GRACE_SECONDS = (
     RETENTION_SCHEDULER_SHUTDOWN_GRACE_SECONDS + 2.0
 )
@@ -142,10 +139,17 @@ def _record_mqtt_runtime(userdata, action, reason=None):
         userdata.runtime.record(action, reason)
 
 
-def _review_issue(userdata, code):
+def _review_issue(userdata, code, *, message_type=None, error=None):
     if isinstance(userdata, MqttConsumerContext) and userdata.runtime is not None:
         userdata.runtime.review_issue(code)
-    logger.warning('Review ingestion diagnostic: %s', code)
+    if error is None:
+        logger.warning('Review ingestion diagnostic: %s', code)
+        return
+    details = 'details=unavailable'
+    with suppress(Exception):
+        details = write_failure_details(error)
+    with suppress(Exception):
+        logger.warning('Review ingestion diagnostic: %s message_type=%s %s', code, message_type, details)
 
 
 def _wake_reviews(userdata):
@@ -154,22 +158,22 @@ def _wake_reviews(userdata):
 
 
 def _start_mqtt_worker(workers, runtime):
-    writer = runtime.begin_worker()
-    process = workers.start(
-        run_mqtt_client, args=(writer, config, DBPATH),
-        shutdown_grace_seconds=10,
-        on_exit=lambda: runtime.stop_worker(writer),
-    )
+    if workers.stopping:
+        return None
+    generation, peer = runtime.begin_worker()
+    mqtt_config = {key: config[key] for key in (
+        'mqtt', 'frigate', 'classification', 'storage', 'media', 'bridge', 'perch',
+    ) if key in config}
+    with peer if peer is not None else nullcontext():
+        process = workers.start('mqtt', mqtt_config, DBPATH, diagnostics=peer, generation=generation)
     if process is None:
-        runtime.stop_worker(writer)
+        runtime.stop_worker()
     return process
 
 
 def _start_scheduler_worker(workers, state, *, monotonic=time.monotonic):
     state.process = workers.start(
-        run_scheduler_child,
-        args=(state.config_snapshot,),
-        shutdown_grace_seconds=SCHEDULER_PARENT_SHUTDOWN_GRACE_SECONDS,
+        'retention', state.config_snapshot, DBPATH, grace=SCHEDULER_PARENT_SHUTDOWN_GRACE_SECONDS,
     )
     state.started_at = monotonic()
     state.restart_at = None
@@ -181,7 +185,7 @@ def _monitor_scheduler_worker(workers, state, *, monotonic=time.monotonic):
 
     now = monotonic()
     if state.process is not None:
-        if state.process.is_alive():
+        if state.process.poll() is None:
             if (
                 state.started_at is not None
                 and now - state.started_at >= SCHEDULER_RESTART_STABLE_SECONDS
@@ -189,7 +193,7 @@ def _monitor_scheduler_worker(workers, state, *, monotonic=time.monotonic):
                 state.restart_delay = SCHEDULER_RESTART_INITIAL_SECONDS
             return state.process
 
-        exitcode = state.process.exitcode
+        exitcode = state.process.returncode
         workers.reap(state.process)
         delay = state.restart_delay
         state.process = None
@@ -698,8 +702,8 @@ def _on_message_inner(client, userdata, message):
                 _review_issue(userdata, issue)
         except ReviewInputError:
             _review_issue(userdata, 'malformed_review')
-        except (sqlite3.Error, OSError, RuntimeError):
-            _review_issue(userdata, 'database_write_failed')
+        except (sqlite3.Error, OSError, RuntimeError) as error:
+            _review_issue(userdata, 'database_write_failed', message_type='review', error=error)
             _wake_reviews(userdata)
         return
     expected_topic = f"{settings.topic_prefix}/events"
@@ -718,9 +722,9 @@ def _on_message_inner(client, userdata, message):
         return
     except ValueError:
         _review_issue(userdata, 'membership_conflict')
-    except (sqlite3.Error, OSError, RuntimeError):
+    except (sqlite3.Error, OSError, RuntimeError) as error:
         # Preparatory metadata must not disable the existing classification path.
-        _review_issue(userdata, 'database_write_failed')
+        _review_issue(userdata, 'database_write_failed', message_type='event', error=error)
         _wake_reviews(userdata)
 
     if isinstance(userdata, MqttConsumerContext) and userdata.reconciler is not None:
@@ -1035,7 +1039,8 @@ def load_config():
 
     config = load_runtime_config()
 
-    frigate_client = FrigateClient(config['frigate']['frigate_url'], frigate_config=config.get('frigate'))
+    frigate_client = FrigateClient(config.get('frigate', {}).get('frigate_url') or '',
+                                   frigate_config=config.get('frigate'))
 
 
 def configure_worker_runtime(runtime_config, database_path):
@@ -1061,25 +1066,56 @@ def _mqtt_runtime_settings(userdata=None):
     return mqtt_settings_from_config(normalize_config(config).config)
 
 
-def run_webui(mqtt_runtime_reader=None, runtime_config=None, database_path=None, restart_capability=None):
+def run_webui(mqtt_runtime_reader=None, runtime_config=None, database_path=None,
+              restart_capability=None, *, ready=None):
+    from werkzeug.serving import ThreadedWSGIServer
+
+    from app.database_admin import DatabaseJobs
+    from app.metadata_tasks import stop_metadata_worker
+
     initialize_worker('webui', restart_capability)
     if runtime_config is not None:
         configure_worker_runtime(runtime_config, database_path)
-    logger.info("Starting Flask app")
-
     set_detection_worker_enabled(not preflight(config))
-    if mqtt_runtime_reader is not None:
-        read_runtime = partial(get_mqtt_runtime_status, mqtt_runtime_reader)
-        app.extensions['mqtt_runtime_status'] = read_runtime
-        start_health_monitor(mqtt_runtime_status=read_runtime)
-    else:
-        start_health_monitor()
+    read_runtime = (partial(get_mqtt_runtime_status, mqtt_runtime_reader) if mqtt_runtime_reader is not None
+                    else lambda: MqttRuntimeSnapshot(reason_code='diagnostics_unavailable'))
+    app.extensions['mqtt_runtime_status'] = read_runtime
+    jobs = app.extensions.setdefault('database_jobs', DatabaseJobs())
+    stop = threading.Event()
+    stopping = False
 
-    app.run(
-        debug=False,
-        host=config.get("webui", {}).get("host", "0.0.0.0"),
-        port=config.get("webui", {}).get("port", DEFAULT_PORT),
-    )
+    def terminate(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    class WebServer(ThreadedWSGIServer):
+        daemon_threads = False  # server_close joins requests and their one-shot helpers.
+
+        def verify_request(self, request, client_address):
+            return not stopping
+
+    previous_term = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with WebServer(config.get('webui', {}).get('host', '0.0.0.0'),
+                       config.get('webui', {}).get('port', DEFAULT_PORT), app) as server:
+            server.timeout = 0.25
+            health = start_health_monitor(mqtt_runtime_status=read_runtime, stop_event=stop)
+            try:
+                if ready is not None:
+                    ready()
+                while not stopping:
+                    server.handle_request()
+            finally:
+                stop.set()
+                background = (jobs.stop(), stop_metadata_worker(), health)
+        # A stuck request or helper prevents a successful exit. Core owns the deadline.
+        for thread in background:
+            if thread is not None:
+                thread.join()
+        if jobs.cleanup_failed:
+            raise RuntimeError('Database job cleanup failed')
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 def initialize_worker_classifier(runtime_writer=None):
@@ -1108,7 +1144,7 @@ def initialize_worker_classifier(runtime_writer=None):
     return observation
 
 
-def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None):
+def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None, *, diagnostic=None):
     initialize_worker('mqtt')
     terminating = False
 
@@ -1119,18 +1155,20 @@ def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None
             raise SystemExit(0)
 
     previous_term = signal.signal(signal.SIGTERM, terminate)
+    publisher = review_worker = None
+    stop = threading.Event()
     try:
         if runtime_config is not None:
             configure_worker_runtime(runtime_config, database_path)
 
         if runtime_writer is not None:
             runtime_writer.record("started")
+        if diagnostic is not None:
+            publisher = threading.Thread(target=publish_mqtt, args=(diagnostic, runtime_writer, stop), daemon=True)
+            publisher.start()
 
         settings = _mqtt_runtime_settings()
 
-        loaded_model = initialize_worker_classifier(runtime_writer)
-
-        logger.info("Classifier initialized in MQTT subprocess")
         logger.info(
             "Starting MQTT client. Connecting to: %s",
             settings.host,
@@ -1155,6 +1193,19 @@ def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None
         client.on_connect = on_connect
 
         configure_mqtt_client(client, settings)
+        client.connect(settings.host, settings.port)
+
+        try:
+            loaded_model = initialize_worker_classifier(runtime_writer)
+        except BaseException:
+            # The network loop has not processed CONNACK. Close the transport
+            # directly so failure cleanup cannot dispatch reconnect callbacks.
+            connection = client.socket()
+            if connection is not None:
+                with suppress(OSError):
+                    connection.close()
+            raise
+        logger.info("Classifier initialized in MQTT subprocess")
 
         # Thread ownership belongs to this supervised child, after native model
         # initialization. TERM unwinds the context before process exit.
@@ -1173,19 +1224,38 @@ def run_mqtt_client(runtime_writer=None, runtime_config=None, database_path=None
                          if DBPATH is not None and cameras and frigate_client is not None else nullcontext())
         with review_worker as reconciler:
             context.reconciler = reconciler
-            client.connect(settings.host, settings.port)
             client.loop_forever()
     finally:
+        stop.set()
+        if publisher is not None and publisher.ident is not None:
+            publisher.join(timeout=1)
+            if publisher.is_alive():
+                raise RuntimeError('MQTT diagnostic publisher did not stop')
         signal.signal(signal.SIGTERM, previous_term)
+        if isinstance(review_worker, ReviewReconciler) and review_worker.thread is not None and review_worker.thread.is_alive():
+            raise RuntimeError('Review reconciliation did not stop')
 
 
-def main():
-    with ExitStack() as lifecycle:
-        return _main(lifecycle)
-
-
-def _main(lifecycle):
+def main(*, native=False):
     configure_logging()
+    with WorkerSupervisor() as workers:
+        with ExitStack() as lifecycle:
+            try:
+                if native:
+                    prepare_native_startup()
+                result = _main(lifecycle, workers)
+            finally:
+                workers.stop()
+        workers.reexec_ready = True
+        if workers.restart_requested:
+            logger.info('Workers stopped; re-executing WAMF')
+            reexec_application()
+        return result
+
+
+def _main(lifecycle, workers):
+    if workers.stopping:
+        return
 
     try:
         load_config()
@@ -1239,69 +1309,68 @@ def _main(lifecycle):
             config_snapshot=build_scheduler_config_snapshot(config)
         )
 
-    previous_children = child_pids()
     mqtt_runtime = MqttRuntimeDiagnostics()
-    with WorkerSupervisor(
-        create_worker_process, on_workers_stopped=mqtt_runtime.close,
-        restart_context=lambda: helper_handoff(previous_children),
-    ) as workers:
-        restart_capability = workers.create_restart_capability()
-        mqtt_process = None
-        if setup_issues:
-            logger.warning(
-                "WAMF setup/configuration required: %s. Starting web/admin UI on port %s; "
-                "MQTT/classification worker is disabled. Complete Configuration in the Admin UI "
-                "and restart WAMF to start detection.",
-                ', '.join(setup_issues),
-                config.get('webui', {}).get('port', DEFAULT_PORT),
-            )
-            flask_process = workers.start(run_webui, args=(mqtt_runtime.reader, config, DBPATH, restart_capability))
-        else:
-            logger.info("Starting processes for Flask and MQTT")
-            flask_process = workers.start(run_webui, args=(mqtt_runtime.reader, config, DBPATH, restart_capability))
+    # Core keeps its relay open until it has stopped supervising these workers.
+    lifecycle.callback(mqtt_runtime.close)
+    workers.create_restart_capability()
+    endpoint = mqtt_runtime.web_channel()
+    with endpoint if endpoint is not None else nullcontext():
+        flask_process = workers.start(
+            'webui', config, DBPATH, diagnostics=endpoint, grace=WEBUI_SHUTDOWN_GRACE_SECONDS,
+        )
+    if workers.stopping:
+        return
+
+    mqtt_process = None
+    if setup_issues:
+        logger.warning("WAMF setup/configuration required: %s. MQTT/classification worker is disabled.", ', '.join(setup_issues))
+    else:
+        mqtt_process = _start_mqtt_worker(workers, mqtt_runtime)
+    mqtt_started_at = time.monotonic()
+    mqtt_restart_at = None
+    mqtt_restart_delay = MQTT_RESTART_INITIAL_SECONDS
+    if scheduler_state is not None:
+        _start_scheduler_worker(workers, scheduler_state)
+    if workers.stopping:
+        return
+
+    startup.mark_succeeded()
+    if mqtt_process is not None:
+        mqtt_runtime.publish()
+    while not workers.stopping and flask_process.poll() is None:
+        workers.poll_restart()
+        if workers.stopping:
+            break
+        now = time.monotonic()
+        if mqtt_process is not None:
+            if mqtt_process.poll() is not None:
+                mqtt_runtime.stop_worker()
+                exitcode = workers.reap(mqtt_process)
+                mqtt_process = None
+                mqtt_restart_at = now + mqtt_restart_delay
+                logger.warning('MQTT subprocess exited unexpectedly (code=%s); retrying in %.1f seconds',
+                               exitcode, mqtt_restart_delay)
+                mqtt_restart_delay = min(mqtt_restart_delay * 2, MQTT_RESTART_MAX_SECONDS)
+            elif now - mqtt_started_at >= MQTT_RESTART_STABLE_SECONDS:
+                mqtt_restart_delay = MQTT_RESTART_INITIAL_SECONDS
+        elif mqtt_restart_at is not None and now >= mqtt_restart_at:
             mqtt_process = _start_mqtt_worker(workers, mqtt_runtime)
-
-        workers.register_web_worker(flask_process)
-
+            mqtt_started_at = time.monotonic()
+            mqtt_restart_at = None
+        mqtt_runtime.poll()
         if scheduler_state is not None:
-            logger.info("Starting native retention scheduler process")
-            _start_scheduler_worker(workers, scheduler_state)
+            _monitor_scheduler_worker(workers, scheduler_state)
+        time.sleep(0.5)
 
-        # Keep worker watchdogs active while Flask is serving, but never
-        # respawn during shutdown or after the Flask worker has exited.
-        startup.mark_succeeded()
-        while not workers.stopping and flask_process.is_alive():
-            workers.poll_restart()
-            if workers.stopping:
-                break
-            if mqtt_process is None:
-                flask_process.join(timeout=0.5)
-            else:
-                mqtt_process.join(timeout=0.5)
-            if workers.stopping or not flask_process.is_alive():
-                break
-
-            if scheduler_state is not None:
-                _monitor_scheduler_worker(workers, scheduler_state)
-
-            if mqtt_process is not None and not mqtt_process.is_alive():
-                workers.reap(mqtt_process)
-                logger.warning("MQTT subprocess exited unexpectedly; restarting")
-                mqtt_process = _start_mqtt_worker(workers, mqtt_runtime)
-
-        if workers.received_signal is not None:
-            action = "Restart" if workers.restart_requested else "Shutdown"
-            logger.info("%s requested by signal %s; stopping all workers", action, workers.received_signal)
-        elif not workers.stopping and flask_process.exitcode not in (None, 0):
-            logger.error('Web worker exited unexpectedly (code=%s); stopping WAMF', flask_process.exitcode)
-            return 1
-
-    logger.info("WAMF stopped; all child processes joined")
+    if mqtt_process is not None:
+        mqtt_runtime.stop_worker()
+    if workers.received_signal is not None:
+        action = "Restart" if workers.restart_requested else "Shutdown"
+        logger.info("%s requested by signal %s; stopping all workers", action, workers.received_signal)
+    elif flask_process.returncode:
+        logger.error('Web worker exited unexpectedly (code=%s); stopping WAMF', flask_process.returncode)
+        return 1
 
 
 if __name__ == '__main__':
-
-    configure_logging()
-    logger.info("Calling main")
-
-    raise SystemExit(main() or 0)
+    raise SystemExit(main(native=True) or 0)

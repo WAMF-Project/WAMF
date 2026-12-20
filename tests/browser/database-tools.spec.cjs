@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process');
 const { test, expect, openAdmin, noHorizontalOverflow } = require('./helpers.cjs');
+const python = process.env.WAMF_BROWSER_PYTHON || '.venv314/bin/python';
 
 // Mutating coverage must never run against a live WAMF instance.
 test.skip(process.env.WAMF_BROWSER_ISOLATED !== '1', 'Database workflow tests require the disposable fixture.');
@@ -129,7 +130,7 @@ test('upload validates real package and rejects a newer schema', async ({ page }
   await expect(page.locator('#database-preview-schema')).toContainText('current');
   await page.locator('#database-cancel-restore').click();
   await expect(page.locator('#database-preview')).toBeHidden();
-  const future = execFileSync('.venv312/bin/python', ['-B', '-c', `
+  const future = execFileSync(python, ['-B', '-c', `
 import io, json, hashlib, sqlite3, zipfile
 from tempfile import TemporaryDirectory
 from pathlib import Path

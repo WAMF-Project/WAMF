@@ -1,4 +1,6 @@
 const { defineConfig } = require('@playwright/test');
+const python = process.env.WAMF_BROWSER_PYTHON || '.venv314/bin/python';
+const pythonCommand = "'" + python.replaceAll("'", "'\\''") + "'";
 
 module.exports = defineConfig({
   testDir: './tests/browser',
@@ -9,7 +11,7 @@ module.exports = defineConfig({
   reporter: [['list']],
   outputDir: 'test-results/browser',
   webServer: process.env.WAMF_BROWSER_ISOLATED === '1' ? {
-    command: '.venv312/bin/python tests/browser/fixture_server.py',
+    command: `${pythonCommand} tests/browser/fixture_server.py`,
     url: 'http://127.0.0.1:7768/admin/config',
     reuseExistingServer: false,
     timeout: 30000,

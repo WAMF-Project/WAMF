@@ -1,14 +1,16 @@
 """Synthetic MQTT/reconciliation evidence. No live services or media."""
 
+import errno
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
-from app import db
+from app import db, review_ingestion
 from app import review_repository as repository
 from app.database_lifecycle import DatabaseLifecycleError, exclusive_database_lifecycle
 from app.frigate_client import FrigateReviewError
@@ -320,6 +322,157 @@ def test_metadata_db_failure_does_not_suppress_legacy_dispatch(path, monkeypatch
     message = SimpleNamespace(topic='custom/events', retain=False, payload=envelope(event_row()))
     speciesid.on_message(Mock(), None, message)
     legacy.assert_called_once()
+
+
+@pytest.fixture
+def ingestion_callback(path, monkeypatch):
+    import speciesid
+
+    monkeypatch.setattr(speciesid, 'DBPATH', path)
+    monkeypatch.setattr(speciesid, 'config', {'mqtt': {'topic_prefix': 'custom'},
+                                             'frigate': {'camera': ['feeder']}})
+    legacy = Mock()
+    monkeypatch.setattr(speciesid, '_process_live_message', legacy)
+    runtime = Mock()
+    reconciler = Mock(status=SimpleNamespace(api_state='unsupported'))
+    context = speciesid.MqttConsumerContext(speciesid._mqtt_runtime_settings(), runtime,
+                                             reconciler=reconciler)
+
+    def dispatch(kind, row):
+        client = Mock()
+        message = SimpleNamespace(topic=f'custom/{kind}s', retain=False, payload=envelope(row))
+        speciesid.on_message(client, context, message)
+        runtime.review_issue.assert_called_once_with('database_write_failed')
+        reconciler.wake.assert_called_once_with()
+        if kind == 'event':
+            runtime.record.assert_called_once_with('event_received', None)
+            legacy.assert_called_once_with(client, message)
+        else:
+            runtime.record.assert_not_called()
+            legacy.assert_not_called()
+
+    return dispatch
+
+
+@pytest.mark.parametrize(('kind', 'row', 'identity'), [
+    ('review', review_row(), 'r1'), ('event', event_row(), 'e1'),
+])
+def test_callback_reports_real_sqlite_lock(path, ingestion_callback, caplog, kind, row, identity):
+    with closing(sqlite3.connect(path)) as blocker:
+        blocker.execute('BEGIN IMMEDIATE')
+        ingestion_callback(kind, row)
+
+    warnings = [record.getMessage() for record in caplog.records
+                if 'database_write_failed' in record.getMessage()]
+    expected = (
+        f'Review ingestion diagnostic: database_write_failed message_type={kind} '
+        f'exception=OperationalError stage=begin id={identity} '
+        'sqlite_errorcode=5 sqlite_errorname=SQLITE_BUSY detail=database_busy'
+    )
+    assert warnings == [expected]
+    assert read_review(path) is None
+    assert read_event(path) is None
+
+
+@pytest.mark.parametrize(('failure', 'expected'), [
+    (OSError(errno.EACCES, 'PRIVATE-DETAIL', '/PRIVATE-PATH'),
+     'exception=PermissionError stage=connect id=e1 errno=13 (EACCES)'),
+    (DatabaseLifecycleError('PRIVATE-DETAIL'), 'exception=DatabaseLifecycleError stage=connect id=e1'),
+])
+def test_callback_reports_non_sqlite_connection_failures(
+        monkeypatch, ingestion_callback, caplog, failure, expected):
+    monkeypatch.setattr(review_ingestion, 'connect_db', Mock(side_effect=failure))
+    ingestion_callback('event', event_row())
+
+    assert f'database_write_failed message_type=event {expected}' in caplog.text
+    assert 'sqlite_error' not in caplog.text
+    assert 'PRIVATE' not in caplog.text
+
+
+@pytest.mark.parametrize(('stage', 'rolled_back', 'persisted'), [
+    ('connection_setup', True, False), ('sql', True, False), ('commit', True, False),
+    ('rollback', True, False), ('close_before_commit', True, False),
+    ('close_after_commit', False, True),
+])
+def test_metadata_transaction_failure_stage_preserves_cleanup_and_exception(
+        path, monkeypatch, stage, rolled_back, persisted):
+    failure = RuntimeError('PRIVATE-DETAIL')
+    body_failure = sqlite3.OperationalError('PRIVATE-SQL-DETAIL')
+    with closing(sqlite3.connect(path)) as raw_conn:
+        conn = Mock(wraps=raw_conn)
+        monkeypatch.setattr(review_ingestion, 'connect_db', Mock(return_value=conn))
+        if stage == 'connection_setup':
+            conn.execute.side_effect = failure
+        elif stage == 'commit':
+            conn.commit.side_effect = failure
+        elif stage == 'rollback':
+            conn.rollback.side_effect = failure
+        elif stage.startswith('close_'):
+            conn.close.side_effect = failure
+
+        with (pytest.raises(RuntimeError) as caught,
+              review_ingestion.metadata_connection(path, callback=True, diagnostic_id='r1') as tx):
+            tx.execute('INSERT INTO frigate_reviews (review_id, camera_name, start_time) '
+                       'VALUES (?, ?, ?)', ('r1', 'feeder', 100))
+            if stage == 'sql':
+                raise failure
+            if stage in ('rollback', 'close_before_commit'):
+                raise body_failure
+
+        assert caught.value is failure
+        if stage in ('rollback', 'close_before_commit'):
+            assert caught.value.__context__ is body_failure
+        assert review_ingestion.write_failure_details(caught.value) == (
+            f'exception=RuntimeError stage={stage} id=r1'
+        )
+        assert conn.execute.call_args_list[0] == call('PRAGMA busy_timeout=50')
+        if stage != 'connection_setup':
+            assert conn.execute.call_args_list[1] == call('BEGIN IMMEDIATE')
+        assert conn.rollback.call_count == int(rolled_back)
+        conn.close.assert_called_once_with()
+
+    assert (read_review(path) is not None) == persisted
+
+
+@pytest.mark.parametrize('identity', ['x' * 201, 'https://host/?token=PRIVATE', 'bad\nPRIVATE', '..'])
+def test_write_failure_details_omit_unsafe_metadata(identity):
+    failure = sqlite3.OperationalError('PRIVATE-SQL-PARAMETER')
+    failure._review_write_context = ('PRIVATE-STAGE', identity)
+    failure.sqlite_errorcode = 2**100
+    failure.sqlite_errorname = 'SQLITE_PRIVATE\nERROR'
+    assert review_ingestion.write_failure_details(failure) == 'exception=OperationalError stage=unknown'
+    failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    assert review_ingestion.write_failure_details(failure) == (
+        'exception=OperationalError stage=unknown sqlite_errorcode=5 detail=database_busy'
+    )
+
+
+@pytest.mark.parametrize('broken', ['annotation', 'formatter', 'logger'])
+def test_diagnostic_failure_leaves_callback_handling_intact(monkeypatch, ingestion_callback, caplog, broken):
+    import speciesid
+
+    class UnannotatableError(RuntimeError):
+        def __setattr__(self, name, value):
+            raise ValueError('PRIVATE-ANNOTATION')
+
+        def __str__(self):
+            raise AssertionError('Exception text must never be read')
+
+    monkeypatch.setattr(review_ingestion, 'connect_db', Mock(side_effect=UnannotatableError()))
+    if broken == 'formatter':
+        monkeypatch.setattr(speciesid, 'write_failure_details', Mock(side_effect=ValueError('PRIVATE-FORMAT')))
+    elif broken == 'logger':
+        monkeypatch.setattr(speciesid.logger, 'warning', Mock(side_effect=OSError('PRIVATE-LOG')))
+
+    ingestion_callback('event', event_row())
+
+    if broken == 'annotation':
+        assert 'message_type=event exception=UnannotatableError stage=unknown' in caplog.text
+    elif broken == 'formatter':
+        assert 'message_type=event details=unavailable' in caplog.text
+    else:
+        speciesid.logger.warning.assert_called_once()
+    assert 'PRIVATE' not in caplog.text
 
 
 def test_malformed_event_is_rejected_without_state_or_classification(path, monkeypatch):
